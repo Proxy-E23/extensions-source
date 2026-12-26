@@ -1,28 +1,27 @@
 package eu.kanade.tachiyomi.multisrc.vinetheme
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.MarkdownDescription
+import keiyoushi.utils.comicTypeLanguage
+import keiyoushi.utils.getStringOrNull
+import keiyoushi.utils.languageTag
 import keiyoushi.utils.string
 import keiyoushi.utils.tryParse
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.jsoup.Jsoup
-import org.jsoup.nodes.TextNode
-import java.util.Locale
 import kotlin.time.Instant
-
-@Serializable
-class BrowseDto(
-    val initialSeries: List<MangaDto>,
-    val initialHasMore: Boolean = false,
-)
 
 @Serializable
 class ApiSeriesResponse(
     val data: List<MangaDto> = emptyList(),
-    val meta: ApiPagination? = null,
+    val meta: ApiPagination?,
 )
 
 @Serializable
@@ -31,112 +30,204 @@ class ApiPagination(
 )
 
 @Serializable
-class GenreListDto(
-    val genres: List<GenreDto> = emptyList(),
-)
+class GenreTagListDto(
+    private val genres: List<GenreDto> = emptyList(),
+    private val tags: List<GenreDto> = emptyList(),
+) {
+    fun toFilterData(): FilterData = FilterData(
+        genres.filter { it.count != 0 }.associate { it.displayName to it.genreSlug },
+        tags.filter { it.count != 0 }.associate { it.displayName to it.genreSlug },
+        FilterData.CURRENT_VERSION,
+    )
+
+    companion object {
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject && "tagTotal" in element
+    }
+}
+
+@Serializable
+class FilterData(
+    val genres: Map<String, String> = emptyMap(),
+    val tags: Map<String, String> = emptyMap(),
+    private val version: Int = 0,
+) {
+    val outdated: Boolean
+        get() = version < CURRENT_VERSION
+
+    companion object {
+        const val CURRENT_VERSION = 1
+    }
+}
 
 @Serializable
 class DetailDto(
     val series: MangaDto,
     val chapters: List<ChapterDto> = emptyList(),
     val totalPages: Int = 1,
-)
+) {
+    companion object {
+        // A linked novel can have its own detail payload on the comic page.
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject &&
+            "series" in element &&
+            "chapters" in element &&
+            (element["series"] as? JsonObject)?.getStringOrNull("type")?.contains("NOVEL", ignoreCase = true) != true
+    }
+}
+
+@Serializable
+class RelatedDto(
+    val similarSeries: List<MangaDto> = emptyList(),
+) {
+    companion object {
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject && "similarSeries" in element
+    }
+}
 
 @Serializable
 class ChapterDetailDto(
     val chapter: ChapterPagesDto,
-)
+) {
+    companion object {
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject && element["chapter"]?.let(ChapterPagesDto::nextJsFilter) == true
+    }
+}
 
 @Serializable
 class ChapterPagesDto(
     val pages: List<PageDto> = emptyList(),
-)
+) {
+    companion object {
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject && "pages" in element
+    }
+}
 
 @Serializable
 class PageDto(
-    val imageUrl: String? = null,
-    val kind: String = "CONTENT",
+    val id: String,
+    val imageUrl: String?,
+    val fragmentMap: String?,
+    val fragmentMapIv: String?,
+    val fragments: List<FragmentDto> = emptyList(),
+)
+
+@Serializable
+class FragmentDto(
+    val fragmentIndex: Int,
+    val imageUrl: String,
+)
+
+@Serializable
+class FragmentKeyDto(
+    val key: String,
+)
+
+@Serializable
+class FragmentMapDto(
+    val w: Int,
+    val h: Int,
+    val fragments: List<FragmentRectDto>,
+)
+
+@Serializable
+class FragmentRectDto(
+    val idx: Int,
+    val x: Int,
+    val y: Int,
+    val w: Int,
+    val h: Int,
+)
+
+@Serializable
+class PageLayout(
+    val width: Int,
+    val height: Int,
+    val parts: List<PagePart>,
+)
+
+@Serializable
+class PagePart(
+    val url: String,
+    val x: Int,
+    val y: Int,
+    val width: Int,
+    val height: Int,
 )
 
 @Serializable
 class MangaDto(
-    val id: String,
-    val title: String,
+    private val id: String,
+    private val title: String,
     @SerialName("coverImage")
-    val coverUrl: String? = null,
-    val slug: String = "",
-    val urlSlug: String? = null,
-    val status: String = "",
-    val type: String = "",
-    val origin: String = "",
-    val rating: Double = 0.0,
-    val isHot: Boolean = false,
-    val isMature: Boolean = false,
-    val salePercent: Int? = null,
-    val originalTitle: String? = null,
-    val aliases: List<String> = emptyList(),
-    val description: String? = null,
-    val genres: List<GenreDto> = emptyList(),
-    val team: TeamDto? = null,
-    val similarSeries: List<MangaDto> = emptyList(),
+    private val coverUrl: String?,
+    private val slug: String = "",
+    private val urlSlug: String?,
+    private val status: String = "",
+    private val type: String = "",
+    private val origin: String = "",
+    private val rating: Double = 0.0,
+    private val ratingCount: Int?,
+    private val isHot: Boolean = false,
+    private val isMature: Boolean = false,
+    private val salePercent: Int?,
+    private val originalTitle: String?,
+    private val aliases: List<String> = emptyList(),
+    private val description: String?,
+    private val genres: List<GenreDto> = emptyList(),
+    private val tags: List<GenreDto> = emptyList(),
+    val team: TeamDto?,
 ) {
-    fun toSManga(baseUrl: String, manga: SManga = SManga.create(), fallbackSlug: String = ""): SManga = manga.apply {
+    val isComic: Boolean
+        get() = type in COMIC_TYPES
+
+    fun toSManga(baseUrl: String, manga: SManga = SManga.create(), fallbackSlug: String = "", author: String? = null): SManga = manga.apply {
         val canonicalSlug = listOf(urlSlug.orEmpty(), memo["slug"]?.string.orEmpty(), fallbackSlug)
             .firstOrNull { it.isNotBlank() }
             ?: slug
 
         title = this@MangaDto.title
-        thumbnail_url = coverUrl?.let { it.toAbsoluteUrl(baseUrl) }
+        thumbnailUrl = coverUrl?.toAbsoluteUrl(baseUrl)
         url = id
         memo = buildJsonObject {
             put("id", id)
             put("slug", canonicalSlug)
         }
         status = this@MangaDto.status.toSMangaStatus()
-        author = team?.name
-        genre = buildList {
-            type.takeIf { it.isNotBlank() }?.let(::add)
-            origin.takeIf { it.isNotBlank() }?.let(::add)
+        this.author = author
+        genres = buildList {
+            type.takeIf { it.isNotBlank() }?.let { add(it.toLabel()) }
+            origin.takeIf { it.isNotBlank() }?.let { add(it.toLabel()) }
             if (isMature) add("Mature")
-            addAll(genres.map { it.displayName })
-        }.distinct().joinToString()
-        description = buildString {
-            this@MangaDto.description?.also {
-                append(it.htmlToText(baseUrl))
-            }
-            val info = buildList {
-                rating.takeIf { it > 0 }?.let { add("Rating: ${"%.1f".format(Locale.US, it)}") }
-                type.takeIf { it.isNotBlank() }?.let { add("Type: $it") }
-                origin.takeIf { it.isNotBlank() }?.let { add("Origin: $it") }
-                if (isHot) add("Featured")
-                if (isMature) add("Mature")
-                salePercent?.takeIf { it > 0 }?.let { add("Sale: $it%") }
-            }
-            if (info.isNotEmpty()) {
-                if (isNotEmpty()) append("\n\n")
-                append(info.joinToString("\n"))
-            }
-            val altTitles = (listOfNotNull(originalTitle) + aliases)
-                .map(String::trim)
-                .filter { it.isNotEmpty() && !it.equals(title, ignoreCase = true) }
-                .distinct()
-            if (altTitles.isNotEmpty()) {
-                if (isNotEmpty()) append("\n\n")
-                append("Alternative titles: \n")
-                append(altTitles.joinToString("\n") { "- $it" })
-            }
-        }.ifEmpty { null }
+            addAll(this@MangaDto.genres.map { it.displayName })
+            addAll(tags.map { it.displayName })
+        }.distinct()
+        originalLanguage = languageTag(origin) ?: comicTypeLanguage(type)
+        altTitles = (listOfNotNull(originalTitle) + aliases).filterNot { it.trim().equals(title, ignoreCase = true) }
+        rating = SManga.Rating.of(this@MangaDto.rating.takeIf { it > 0 }, max = 10, votes = ratingCount)
+        description = MarkdownDescription.Builder()
+            .info(
+                "Featured".takeIf { isHot },
+                "Mature".takeIf { isMature },
+                salePercent?.takeIf { it > 0 }?.let { "Sale: $it%" },
+            )
+            .separator()
+            .description(this@MangaDto.description?.let { Jsoup.parseBodyFragment(it, baseUrl).body() })
+            .build()
+        extraInfo = listOf(
+            SManga.ExtraInfo("Type", type.toLabel()),
+            SManga.ExtraInfo("Origin", origin.toLabel()),
+        )
     }
 }
 
 @Serializable
 class GenreDto(
-    val name: String = "",
-    val slug: String = "",
-    val genre: GenreSlugDto? = null,
+    private val name: String = "",
+    private val slug: String = "",
+    private val genre: GenreSlugDto?,
+    val count: Int?,
 ) {
     val displayName: String
-        get() = (if (name.isNotBlank()) name else genre?.slug.orEmpty()).stripEmoji()
+        get() = (name.ifBlank { genre?.slug.orEmpty() }).stripEmoji().let { if (count == null) it else "$it ($count)" }
 
     val genreSlug: String
         get() = slug.ifBlank { genre?.slug.orEmpty() }
@@ -149,24 +240,30 @@ class GenreSlugDto(
 
 @Serializable
 class TeamDto(
-    val name: String? = null,
+    val name: String?,
 )
 
 @Serializable
 class ChapterDto(
-    val id: String,
+    private val id: String,
     val number: Double,
-    val title: String? = null,
-    val publishedAt: String? = null,
-    @SerialName("isLocked")
+    private val title: String?,
+    private val publishedAt: String?,
+    private val coverImage: String? = null,
     val isLocked: Boolean = false,
+    private val coinPrice: Int = if (isLocked) 1 else 0,
 ) {
-    fun toSChapter(manga: SManga): SChapter = SChapter.create().apply {
-        val numberString = number.toString().removeSuffix(".0")
+    fun toSChapter(manga: SManga, team: String?, baseUrl: String): SChapter = SChapter.create().apply {
+        val numberString = this@ChapterDto.number.toString().removeSuffix(".0")
         name = if (title.isNullOrBlank() || title == numberString) "Chapter $numberString" else title
-        if (isLocked) name = "\uD83D\uDD12 $name"
-        date_upload = Instant.tryParse(publishedAt)
-        chapter_number = number.toFloat()
+        contentAccess = when {
+            isLocked -> SChapter.ContentAccess.Locked
+            coinPrice != 0 -> SChapter.ContentAccess.Unlocked
+            else -> SChapter.ContentAccess.Open
+        }
+        dateUpload = Instant.tryParse(publishedAt)
+        scanlators = listOfNotNull(team)
+        this.number = this@ChapterDto.number
         val mangaSlug = manga.memo["slug"]?.string.orEmpty()
         url = id
         memo = buildJsonObject {
@@ -175,29 +272,57 @@ class ChapterDto(
             put("number", numberString)
             put("isLocked", isLocked)
         }
+        // The cover is the chapter's first page, a full-height strip: resized by the site's image optimizer as its
+        // own chapter list does, shown cropped in a 40x56 box
+        thumbnail = coverImage?.ifEmpty { null }?.let {
+            val url = baseUrl.toHttpUrl().newBuilder()
+                .addPathSegments("_next/image")
+                .addQueryParameter("url", it)
+                .addQueryParameter("w", "256")
+                .addQueryParameter("q", "75")
+                .build()
+            SChapter.Thumbnail(url.toString(), 5.0 / 7)
+        }
     }
 }
 
-fun String.toSMangaStatus(): Int = when (this) {
-    "ONGOING" -> SManga.ONGOING
-    "COMPLETED" -> SManga.COMPLETED
-    "HIATUS" -> SManga.ON_HIATUS
-    "CANCELLED" -> SManga.CANCELLED
-    else -> SManga.UNKNOWN
-}
-
-fun String.stripEmoji(): String = replace(Regex("[^\\p{ASCII}\\p{L}0-9\\- ]+")) { "" }.trim()
-
-private fun String.htmlToText(baseUrl: String): String {
-    val document = Jsoup.parseBodyFragment(this, baseUrl)
-    document.select("a[href]").forEach { link ->
-        val url = link.absUrl("href")
-        val text = link.text()
-        link.replaceWith(TextNode(if (text.isBlank()) url else "[$text]($url)"))
+@Serializable
+class JsonLdScriptDto(
+    @SerialName("__html")
+    val html: String,
+) {
+    companion object {
+        fun nextJsFilter(element: JsonElement): Boolean = element is JsonObject && element.getStringOrNull("__html")?.contains(""""@type":"Book"""") == true
     }
-    document.select("p").forEach { it.after("\n\n") }
-    document.select("br").forEach { it.replaceWith(TextNode("\n")) }
-    return document.wholeText().trim()
 }
 
-fun String.toAbsoluteUrl(baseUrl: String): String = if (startsWith("http")) this else "$baseUrl$this"
+@Serializable
+class JsonLdBookDto(
+    val author: JsonLdPersonDto?,
+)
+
+@Serializable
+class JsonLdPersonDto(
+    val name: String?,
+)
+
+private val COMIC_TYPES = setOf("MANHWA", "MANHUA", "MANGA", "WEBTOON")
+
+private fun String.toLabel(): String = lowercase().split('_').joinToString(" ") { it.replaceFirstChar(Char::uppercase) }
+
+private fun String.toSMangaStatus(): SManga.Status = when (this) {
+    "ONGOING" -> SManga.Status.ONGOING
+    "COMPLETED" -> SManga.Status.COMPLETED
+    "HIATUS" -> SManga.Status.ON_HIATUS
+    "DROPPED" -> SManga.Status.DROPPED
+    "CANCELLED" -> SManga.Status.CANCELLED
+    "DISCONTINUED" -> SManga.Status.CANCELLED
+    "UPCOMING" -> SManga.Status.UPCOMING
+    else -> SManga.Status.UNKNOWN
+}
+
+private val EMOJI_REGEX = Regex("""[^\p{ASCII}\p{L}0-9\- ]+""")
+
+private fun String.stripEmoji(): String = replace(EMOJI_REGEX, "").trim()
+
+internal fun String.toAbsoluteUrl(baseUrl: String): String? = baseUrl.toHttpUrl().resolve(this)?.toString()

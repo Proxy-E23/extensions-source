@@ -3,13 +3,14 @@
 package eu.kanade.tachiyomi.multisrc.gattsu
 
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.tryParseDate
 import okhttp3.Headers
@@ -23,17 +24,16 @@ import java.util.Locale
 
 abstract class Gattsu : KeiSource() {
 
-    override fun Headers.Builder.configureHeaders(): Headers.Builder = set("Accept", ACCEPT)
-        .set("Accept-Language", ACCEPT_LANGUAGE)
+    override fun Headers.Builder.configureHeaders(): Headers.Builder = set("Accept-Language", ACCEPT_LANGUAGE)
 
     // Website does not have a popular, so the latest listing is used instead.
     override val supportsLatest = false
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val path = if (page == 1) "" else "page/$page"
-        val document = client.get("$baseUrl/$path").asJsoup()
+        val document = client.get("$baseUrl/$path", Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(latestUpdatesSelector()).map { element ->
             latestUpdatesFromElement(element)
         }
@@ -48,7 +48,7 @@ abstract class Gattsu : KeiSource() {
 
     open fun latestUpdatesFromElement(element: Element): SManga = SManga.create().apply {
         title = element.select("span.thumb-titulo").first()!!.text()
-        thumbnail_url = element.select("span.thumb-imagem img.wp-post-image").first()!!.attr("src")
+        thumbnailUrl = element.select("span.thumb-imagem img.wp-post-image").first()!!.attr("src")
         setUrlWithoutDomain(element.attr("href"))
     }
 
@@ -60,7 +60,7 @@ abstract class Gattsu : KeiSource() {
             .addQueryParameter("post_type", "post")
             .build()
 
-        val document = client.get(searchUrl).asJsoup()
+        val document = client.get(searchUrl, Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(searchMangaSelector()).map { element ->
             searchMangaFromElement(element)
         }
@@ -80,17 +80,17 @@ abstract class Gattsu : KeiSource() {
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.all(String::isEmpty)) return null
 
-        return mangaDetailsParse(client.get(url).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
+        return mangaDetailsParse(client.get(url, Fetch.DOCUMENT).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
     }
 
     // Details and chapters come from the same page
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(mangaDetailsParse(document), chapterListParse(document))
     }
 
@@ -99,14 +99,14 @@ abstract class Gattsu : KeiSource() {
 
         title = postBox.select("h1.post-titulo").first()!!.text()
         author = postBox.select("ul.post-itens li:contains(Artista) a").firstOrNull()?.text()
-        genre = postBox.select("ul.post-itens li:contains(Tags) a")
-            .joinToString(", ") { it.text() }
+        genres = postBox.select("ul.post-itens li:contains(Tags) a")
+            .map { it.text() }
         description = postBox.select("div.post-texto p")
             .joinToString("\n\n") { it.text() }
             .replace("Sinopse :", "")
             .trim()
-        status = SManga.COMPLETED
-        thumbnail_url = postBox.select("div.post-capa > img.wp-post-image")
+        status = SManga.Status.COMPLETED
+        thumbnailUrl = postBox.select("div.post-capa > img.wp-post-image")
             .attr("src")
             .withoutSize()
     }
@@ -124,8 +124,8 @@ abstract class Gattsu : KeiSource() {
 
     open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         name = "Capítulo único"
-        scanlator = element.select("ul.post-itens li:contains(Tradutor) a").firstOrNull()?.text()
-        date_upload = element.ownerDocument()!!.select("meta[property=article:published_time]").firstOrNull()
+        scanlators = listOfNotNull(element.selectFirst("ul.post-itens li:contains(Tradutor) a")?.text())
+        dateUpload = element.ownerDocument()!!.select("meta[property=article:published_time]").firstOrNull()
             ?.attr("content")
             .orEmpty()
             .toDate()
@@ -136,15 +136,14 @@ abstract class Gattsu : KeiSource() {
         "div.meio div.post-box.listaImagens div.galeriaHtml img"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         return document.select(pageListSelector())
             .mapIndexed { i, el ->
                 Page(i, document.location(), imageUrl = el.imgAttr().withoutSize())
             }
     }
 
-    override fun imageRequest(page: Page): Request = super.imageRequest(page).newBuilder()
-        .header("Accept", ACCEPT_IMAGE)
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
         .header("Referer", page.url)
         .build()
 
@@ -159,9 +158,6 @@ abstract class Gattsu : KeiSource() {
     protected fun String.withoutSize(): String = this.replace(THUMB_SIZE_REGEX, ".")
 
     companion object {
-        private const val ACCEPT = "text/html,application/xhtml+xml,application/xml;q=0.9," +
-            "image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"
-        private const val ACCEPT_IMAGE = "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8"
         private const val ACCEPT_LANGUAGE = "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7,es;q=0.6,gl;q=0.5"
 
         private val THUMB_SIZE_REGEX = "-\\d+x\\d+\\.".toRegex()

@@ -2,9 +2,10 @@
 
 package eu.kanade.tachiyomi.multisrc.hentaihand
 
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.languageTag
 import keiyoushi.utils.tryParseDate
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -72,14 +73,14 @@ class ChapterDto(
     fun toSChapter(slug: String) = SChapter.create().also { chapter ->
         chapter.url = "$slug/${this.slug}"
         chapter.name = name ?: "Chapter"
-        chapter.date_upload = parseDate(added_at)
+        chapter.dateUpload = parseDate(added_at)
     }
 
     fun toSChapter() = SChapter.create().also { chapter ->
         chapter.url = slug
         chapter.name = "Chapter"
-        chapter.date_upload = parseDate(updated_at)
-        chapter.chapter_number = 1f
+        chapter.dateUpload = parseDate(updated_at)
+        chapter.number = 1.0
     }
 }
 
@@ -107,30 +108,33 @@ class MangaDto(
     fun toSManga() = SManga.create().also { manga ->
         manga.url = slug.prependIndent("/en/comic/")
         manga.title = title
-        manga.thumbnail_url = image_url
+        manga.thumbnailUrl = image_url
     }
 
-    fun toSMangaDetails() = toSManga().also { manga ->
+    fun toSMangaDetails(lang: String) = toSManga().also { manga ->
         manga.artist = artists?.toNames()
         manga.author = authors?.toNames() ?: manga.artist
-        manga.genre = listOfNotNull(tags, relationships).flatten().toNames()
+        manga.genres = listOfNotNull(tags, relationships).flatten().map { it.name }
         manga.status = when (status) {
-            "complete" -> SManga.COMPLETED
-            "ongoing" -> SManga.ONGOING
-            "onhold" -> SManga.ONGOING
-            "canceled" -> SManga.COMPLETED
-            else -> SManga.COMPLETED
+            "complete" -> SManga.Status.COMPLETED
+            "ongoing" -> SManga.Status.ONGOING
+            "onhold" -> SManga.Status.ONGOING
+            "canceled" -> SManga.Status.COMPLETED
+            else -> SManga.Status.COMPLETED
         }
-        manga.description = listOf(
-            Pair("Alternative Title", alternative_title),
-            Pair("Groups", groups?.toNames()),
-            Pair("Description", description),
-            Pair("Pages", pages?.toString()),
-            Pair("Category", category?.name),
-            Pair("Language", language?.name),
-            Pair("Parodies", parodies?.toNames()),
-            Pair("Characters", characters?.toNames()),
-        ).filter { !it.second.isNullOrEmpty() }.joinToString("\n\n") { "${it.first}: ${it.second}" }
+        manga.altTitles = listOfNotNull(alternative_title)
+        manga.description = listOfNotNull(
+            description?.takeIf { it.isNotBlank() },
+            category?.name?.let { "Category: $it" },
+            language?.name?.let { "Language: $it" },
+        ).joinToString("\n\n").ifEmpty { null }
+        manga.extraInfo = listOf(
+            SManga.ExtraInfo("Groups", groups?.toNames()),
+            SManga.ExtraInfo("Pages", pages?.toString()),
+            SManga.ExtraInfo("Parodies", parodies?.toNames()),
+            SManga.ExtraInfo("Characters", characters?.toNames()),
+        )
+        if (lang == "all") manga.language = language?.name?.lowercase()?.let { languageTag(it) }
     }
 }
 

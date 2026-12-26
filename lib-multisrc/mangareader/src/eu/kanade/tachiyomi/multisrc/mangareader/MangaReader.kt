@@ -2,13 +2,14 @@ package eu.kanade.tachiyomi.multisrc.mangareader
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import kotlinx.serialization.Serializable
@@ -38,7 +39,7 @@ abstract class MangaReader : KeiSource() {
 
     protected open val sortPopularValue = "most-viewed"
 
-    override suspend fun getPopularManga(page: Int): MangasPage = getSearchMangaList(
+    override suspend fun getPopularMangaList(page: Int): MangasPage = getSearchMangaList(
         page,
         "",
         FilterList(SortFilter(sortFilterName, sortFilterParam, sortFilterValues(), sortPopularValue)),
@@ -48,7 +49,7 @@ abstract class MangaReader : KeiSource() {
 
     protected open val sortLatestValue = "latest-updated"
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = getSearchMangaList(
+    override suspend fun getLatestMangaList(page: Int): MangasPage = getSearchMangaList(
         page,
         "",
         FilterList(SortFilter(sortFilterName, sortFilterParam, sortFilterValues(), sortLatestValue)),
@@ -77,7 +78,7 @@ abstract class MangaReader : KeiSource() {
     }.build()
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
-        val response = client.get(searchMangaUrl(page, query, filters))
+        val response = client.get(searchMangaUrl(page, query, filters), Fetch.DOCUMENT)
         return searchMangaParse(response)
     }
 
@@ -87,7 +88,7 @@ abstract class MangaReader : KeiSource() {
         setUrlWithoutDomain(element.attr("href"))
         element.selectFirst("img")!!.let {
             title = it.attr("alt")
-            thumbnail_url = it.imgAttr()
+            thumbnailUrl = it.imgAttr()
         }
     }
 
@@ -107,7 +108,7 @@ abstract class MangaReader : KeiSource() {
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host) return null
         val manga = SManga.create().apply { this.url = url.encodedPath }
-        return fetchMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga.takeIf { it.title.isNotEmpty() }
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga().takeIf { it.title.isNotEmpty() }
     }
 
     private val authorText: String = when (lang) {
@@ -120,13 +121,13 @@ abstract class MangaReader : KeiSource() {
         else -> "Status"
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         parseMangaDetails(document, manga)
         return SMangaUpdate(manga, parseChapterList(document))
     }
@@ -134,19 +135,11 @@ abstract class MangaReader : KeiSource() {
     open fun parseMangaDetails(document: Document, manga: SManga) {
         document.selectFirst("#ani_detail")?.run {
             selectFirst(".manga-name")?.let { manga.title = it.ownText() }
-            manga.thumbnail_url = selectFirst("img")?.imgAttr()
-            manga.genre = select(".genres > a").joinToString { it.ownText() }
+            manga.thumbnailUrl = selectFirst("img")?.imgAttr()
+            manga.genres = select(".genres > a").map { it.ownText() }
 
-            manga.description = buildString {
-                selectFirst(".description")?.ownText()?.let { append(it) }
-                append("\n\n")
-                selectFirst(".manga-name-or")?.ownText()?.let {
-                    if (it.isNotEmpty() && it != manga.title) {
-                        append("Alternative Title: ")
-                        append(it)
-                    }
-                }
-            }.trim()
+            manga.description = selectFirst(".description")?.ownText()
+            manga.altTitles = listOfNotNull(selectFirst(".manga-name-or")?.ownText()?.takeIf { it != manga.title })
 
             select(".anisc-info > .item").forEach { info ->
                 when (info.selectFirst(".item-head")?.ownText()) {
@@ -189,12 +182,12 @@ abstract class MangaReader : KeiSource() {
         return manga
     }
 
-    open fun String?.getStatus(): Int = when (this?.lowercase()) {
-        "ongoing", "publishing", "releasing" -> SManga.ONGOING
-        "completed", "finished" -> SManga.COMPLETED
-        "on-hold", "on_hiatus" -> SManga.ON_HIATUS
-        "canceled", "discontinued" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    open fun String?.getStatus(): SManga.Status = when (this?.lowercase()) {
+        "ongoing", "publishing", "releasing" -> SManga.Status.ONGOING
+        "completed", "finished" -> SManga.Status.COMPLETED
+        "on-hold", "on_hiatus" -> SManga.Status.ON_HIATUS
+        "canceled", "discontinued" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
     // ============================== Chapters ==============================
@@ -215,7 +208,7 @@ abstract class MangaReader : KeiSource() {
     // =============================== Pages ================================
 
     open suspend fun getChapterId(chapter: SChapter): String {
-        val document = client.get(baseUrl + chapter.url).asJsoup()
+        val document = client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup()
         return document.selectFirst("div[data-reading-id]")
             ?.attr("data-reading-id")
             .orEmpty()
@@ -239,7 +232,7 @@ abstract class MangaReader : KeiSource() {
             .add("X-Requested-With", "XMLHttpRequest")
             .build()
 
-        val response = client.get(getAjaxUrl(chapterId), ajaxHeaders)
+        val response = client.get(getAjaxUrl(chapterId), ajaxHeaders, Fetch.XHR)
         val document = response.parseHtmlProperty()
 
         return document.select(pageListParseSelector()).mapIndexed { index, element ->
@@ -251,11 +244,10 @@ abstract class MangaReader : KeiSource() {
         }
     }
 
-    override fun imageRequest(page: Page): Request = Request.Builder()
+    override fun getImageRequest(page: Page): Request = Request.Builder()
         .url(page.imageUrl!!)
         .headers(
             headers.newBuilder()
-                .removeAll("Origin")
                 .set("Referer", page.imageUrl!!)
                 .build(),
         )

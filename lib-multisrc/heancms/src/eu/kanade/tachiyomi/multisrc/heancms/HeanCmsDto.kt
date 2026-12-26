@@ -1,7 +1,8 @@
 package eu.kanade.tachiyomi.multisrc.heancms
 
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.utils.comicTypeLanguage
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.buildJsonObject
@@ -63,7 +64,7 @@ class HeanCmsSeriesDto(
     val title: String,
     private val tags: List<HeanCmsTagDto>? = emptyList(),
     @SerialName("alternative_names") private val alternativeNames: String? = null,
-    private val rating: Float? = null,
+    private val rating: Double?,
     @SerialName("ratings_count") private val ratingsCount: Int? = null,
     @SerialName("release_schedule") private val releaseSchedule: Map<String, Boolean>? = null,
     @SerialName("release_year") private val releaseYear: String? = null,
@@ -85,59 +86,45 @@ class HeanCmsSeriesDto(
         coverPath: String,
         mangaSubDirectory: String,
         format: String,
+        ratingMax: Int,
     ): SManga = SManga.create().apply {
         title = this@HeanCmsSeriesDto.title
         author = this@HeanCmsSeriesDto.author?.toCreditOrNull()
         artist = studio?.toCreditOrNull()
         description = buildDescription()
-        genre = tags.orEmpty()
+        altTitles = alternativeNames?.split("|", "\n")?.filter { it.trim() != title }.orEmpty()
+        rating = SManga.Rating.of(this@HeanCmsSeriesDto.rating, max = ratingMax, votes = ratingsCount)
+        extraInfo = listOf(
+            SManga.ExtraInfo("Updates", updateDays()),
+            SManga.ExtraInfo("Released", releaseYear),
+        )
+        genres = tags.orEmpty()
             .map(HeanCmsTagDto::name)
             .sorted()
             .plus(format)
-            .joinToString()
-        thumbnail_url = thumbnail.ifEmpty { null }
+        originalLanguage = comicTypeLanguage(badge)
+        thumbnailUrl = thumbnail.ifEmpty { null }
             ?.toAbsoluteThumbnailUrl(cdnUrl, coverPath)
-        status = this@HeanCmsSeriesDto.status?.toStatus() ?: SManga.UNKNOWN
+        status = this@HeanCmsSeriesDto.status?.toStatus() ?: SManga.Status.UNKNOWN
         url = "/$mangaSubDirectory/$slug#$id"
         memo = buildJsonObject { put(FORMAT_MEMO, format) }
     }
 
-    private fun buildDescription(): String = buildString {
-        val descriptionBody = description?.let(Jsoup::parseBodyFragment)
-        descriptionBody?.select("p")
-            ?.joinToString("\n\n") { it.text() }
-            ?.ifEmpty { descriptionBody.text().replace("\n", "\n\n") }
-            ?.takeUnless { it == "-" }
-            ?.let(::append)
-
-        val info = listOfNotNull(
-            rating?.let { rating ->
-                "Rating: %.2f".format(Locale.ROOT, rating) + (ratingsCount?.let { " ($it ratings)" } ?: "")
-            },
-            releaseSchedule
-                ?.takeIf { status == "Ongoing" }
-                ?.filterValues { it }
-                ?.keys
-                ?.mapNotNull(WEEKDAYS::get)
-                ?.sortedBy(DayOfWeek::getValue)
-                ?.takeIf { it.isNotEmpty() }
-                ?.joinToString(prefix = "Updates: ") { it.getDisplayName(TextStyle.FULL, Locale.ENGLISH) },
-            releaseYear?.takeIf { it.isNotBlank() }?.let { "Released: $it" },
-        )
-        if (info.isNotEmpty()) {
-            if (isNotEmpty()) append("\n\n")
-            info.joinTo(this, "\n")
-        }
-
-        val altNames = alternativeNames?.split("|")
-            ?.map(String::trim)
-            ?.filter { it.isNotEmpty() && it != title }
-        if (!altNames.isNullOrEmpty()) {
-            if (isNotEmpty()) append("\n\n")
-            append("Alternative names:\n")
-            altNames.joinTo(this, "\n") { "- $it" }
-        }
+    private fun buildDescription(): String? {
+        val descriptionBody = description?.let(Jsoup::parseBodyFragment) ?: return null
+        return descriptionBody.select("p")
+            .joinToString("\n\n") { it.text() }
+            .ifEmpty { descriptionBody.text().replace("\n", "\n\n") }
+            .takeUnless { it == "-" }
     }
+
+    private fun updateDays(): String? = releaseSchedule
+        ?.takeIf { status == "Ongoing" }
+        ?.filterValues { it }
+        ?.keys
+        ?.mapNotNull(WEEKDAYS::get)
+        ?.sortedBy(DayOfWeek::getValue)
+        ?.joinToString { it.getDisplayName(TextStyle.FULL, Locale.ENGLISH) }
 }
 
 @Serializable
@@ -155,12 +142,15 @@ class HeanCmsChapterDto(
     @SerialName("chapter_name") private val name: String,
     @SerialName("chapter_title") private val title: String? = null,
     @SerialName("chapter_slug") private val slug: String,
+    @SerialName("chapter_thumbnail") private val thumbnail: String? = null,
     @SerialName("created_at") private val createdAt: String? = null,
     val price: Int? = null,
 ) {
     fun toSChapter(
         seriesSlug: String,
         mangaSubDirectory: String,
+        cdnUrl: String,
+        coverPath: String,
     ): SChapter = SChapter.create().apply {
         name = this@HeanCmsChapterDto.name.trim()
 
@@ -172,9 +162,13 @@ class HeanCmsChapterDto(
             name += " \uD83D\uDD12"
         }
 
-        date_upload = createdAt?.let { Instant.parseOrNull(it)?.toEpochMilliseconds() } ?: 0L
+        dateUpload = createdAt?.let { Instant.parseOrNull(it)?.toEpochMilliseconds() } ?: 0L
 
         url = "/$mangaSubDirectory/$seriesSlug/$slug#$id"
+
+        // About 250x150 on Omega Scans
+        thumbnail = this@HeanCmsChapterDto.thumbnail?.ifEmpty { null }
+            ?.let { SChapter.Thumbnail(it.toAbsoluteThumbnailUrl(cdnUrl, coverPath), 5.0 / 3) }
     }
 }
 
@@ -218,10 +212,10 @@ private fun String.toCreditOrNull(): String? = trim().takeUnless { it.isEmpty() 
 
 private fun String.toAbsoluteThumbnailUrl(cdnUrl: String, coverPath: String): String = if (startsWith("https://") || startsWith("http://")) this else "$cdnUrl/$coverPath$this"
 
-fun String.toStatus(): Int = when (this) {
-    "Ongoing" -> SManga.ONGOING
-    "Hiatus" -> SManga.ON_HIATUS
-    "Dropped" -> SManga.CANCELLED
-    "Completed", "Finished" -> SManga.COMPLETED
-    else -> SManga.UNKNOWN
+fun String.toStatus(): SManga.Status = when (this) {
+    "Ongoing" -> SManga.Status.ONGOING
+    "Hiatus" -> SManga.Status.ON_HIATUS
+    "Dropped" -> SManga.Status.DROPPED
+    "Completed", "Finished" -> SManga.Status.COMPLETED
+    else -> SManga.Status.UNKNOWN
 }

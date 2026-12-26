@@ -3,18 +3,19 @@ package eu.kanade.tachiyomi.multisrc.greenshit
 import android.content.SharedPreferences
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonRequestBody
@@ -65,23 +66,23 @@ abstract class GreenShit :
 
     override fun Headers.Builder.configureHeaders() = set("scan-id", scanId)
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = "$apiUrl/obras/ranking".toHttpUrl().newBuilder()
             .addQueryParameter("tipo", "visualizacoes_geral")
             .addQueryParameter("limite", limitPerPage)
             .addQueryParameter("pagina", page.toString())
             .addQueryParameter("gen_id", defaultGenreId)
             .build()
-        return parseMangaList(client.get(url))
+        return parseMangaList(client.get(url, Fetch.XHR))
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = "$apiUrl/obras/atualizacoes".toHttpUrl().newBuilder()
             .addQueryParameter("pagina", page.toString())
             .addQueryParameter("limite", limitPerPage)
             .addQueryParameter("gen_id", defaultGenreId)
             .build()
-        return parseMangaList(client.get(url))
+        return parseMangaList(client.get(url, Fetch.XHR))
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -117,7 +118,7 @@ abstract class GreenShit :
             }
         }
 
-        return parseMangaList(client.get(url.build()))
+        return parseMangaList(client.get(url.build(), Fetch.XHR))
     }
 
     private fun parseMangaList(response: Response): MangasPage {
@@ -134,7 +135,7 @@ abstract class GreenShit :
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl${manga.url.replace("obra/", "obras/")}"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -144,15 +145,15 @@ abstract class GreenShit :
         val chapterList = dto.chapters
             .map { it.toSChapter() }
             .distinctBy { it.url }
-            .sortedByDescending { it.chapter_number }
+            .sortedByDescending { it.chapterNumber }
         return SMangaUpdate(dto.toSManga(cdnApiUrl, isDetails = true), chapterList)
     }
 
-    private suspend fun fetchManga(id: String) = client.get("$apiUrl/obras/$id").parseAs<GreenShitMangaDto>()
+    private suspend fun fetchManga(id: String) = client.get("$apiUrl/obras/$id", Fetch.XHR).parseAs<GreenShitMangaDto>()
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterId = chapter.url.substringAfter("/capitulo/")
-        val response = client.get("$apiUrl/capitulos/$chapterId", ensureSuccess = false)
+        val response = client.get("$apiUrl/capitulos/$chapterId", Fetch.XHR, ensureSuccess = false)
         if (response.code == 403) {
             val message = runCatching { response.parseAs<GreenShitErrorDto>().message }
                 .getOrElse { "Faça login" }
@@ -163,7 +164,7 @@ abstract class GreenShit :
 
     override val supportsFilterFetching get() = supportsFilters && (genresList.isEmpty() || tagsList.isEmpty())
 
-    override suspend fun fetchFilterData(): JsonElement = client.get("$apiUrl/obras/filtros").parseAs<JsonElement>()
+    override suspend fun fetchFilterData(): JsonElement = client.get("$apiUrl/obras/filtros", Fetch.XHR).parseAs<JsonElement>()
 
     override fun getFilterList(data: JsonElement?): FilterList {
         if (!supportsFilters) return FilterList()
@@ -265,7 +266,12 @@ abstract class GreenShit :
             val headers = headersBuilder().set("Accept", "application/json").build()
 
             val response = network.client.newCall(
-                POST("$apiUrl/auth/login", headers, body),
+                Request.Builder()
+                    .url("$apiUrl/auth/login")
+                    .headers(headers)
+                    .post(body)
+                    .fetch(Fetch.XHR)
+                    .build(),
             ).execute()
 
             if (!response.isSuccessful) {

@@ -6,9 +6,8 @@ plugins {
 
 keiyoushi {
     name = "Capibara Traductor"
-    versionCode = 14
+    versionCode = 15
     contentWarning = ContentWarning.MIXED
-    libVersion = "1.6"
     source {
         lang = "es"
         baseUrl = "https://capibaratraductor.com"

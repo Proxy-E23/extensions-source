@@ -2,14 +2,18 @@ package eu.kanade.tachiyomi.multisrc.fuzzydoodle
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.getUrlWithoutDomain
+import keiyoushi.utils.MarkdownDescription
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.comicTypeLanguage
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import kotlinx.serialization.json.JsonElement
@@ -25,7 +29,7 @@ import java.util.Calendar
 abstract class FuzzyDoodle : KeiSource() {
 
     // Popular
-    override suspend fun getPopularManga(page: Int) = popularMangaParse(client.get("$baseUrl/manga?page=$page").asJsoup())
+    override suspend fun getPopularMangaList(page: Int) = popularMangaParse(client.get("$baseUrl/manga?page=$page", Fetch.DOCUMENT).asJsoup())
 
     open fun popularMangaSelector() = "div#card-real"
     open fun popularMangaNextPageSelector() = "ul.pagination > li:last-child:not(.pagination-disabled)"
@@ -38,21 +42,21 @@ abstract class FuzzyDoodle : KeiSource() {
         return MangasPage(entries, hasNextPage)
     }
 
-    open fun popularMangaFromElement(element: Element) = SManga.create().apply {
-        setUrlWithoutDomain(element.selectFirst("a")!!.absUrl("href"))
-        title = element.selectFirst("h2.text-sm")!!.text()
-        thumbnail_url = element.selectFirst("img")?.imgAttr()
-    }
+    open fun popularMangaFromElement(element: Element) = SManga(
+        url = getUrlWithoutDomain(element.selectFirst("a")!!.absUrl("href")),
+        title = element.selectFirst(".text-sm, .ls-title")!!.text(),
+        thumbnailUrl = element.selectFirst("img")?.imgAttr(),
+    )
 
     // latest
     protected open val latestFromHomePage = false
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val url = if (latestFromHomePage) latestHomePageUrl(page) else latestPageUrl(page)
-        val document = client.get(url).asJsoup()
+        val document = client.get(url, Fetch.DOCUMENT).asJsoup()
         val entries = document.select(latestUpdatesSelector())
             .map(::latestUpdatesFromElement)
-        val hasNextPage = document.selectFirst(latestUpdatesNextPageSelector()) != null
+        val hasNextPage = (latestFromHomePage && page == 1) || document.selectFirst(latestUpdatesNextPageSelector()) != null
 
         return MangasPage(entries, hasNextPage)
     }
@@ -62,12 +66,11 @@ abstract class FuzzyDoodle : KeiSource() {
     protected open fun latestPageUrl(page: Int) = "$baseUrl/latest?page=$page"
 
     open fun latestUpdatesSelector() = if (latestFromHomePage) {
-        "section:has(h2:containsOwn(Recent Chapters)) div#card-real," +
-            " section:has(h2:containsOwn(Chapitres récents)) div#card-real"
+        "section:has(h2:matchesOwn(Recent Chapters|Chapitres récents)) div#card-real," +
+            " section.ls-section:has(#ls-latest-title) .ls-card"
     } else {
         popularMangaSelector()
     }
-
     open fun latestUpdatesNextPageSelector() = popularMangaNextPageSelector()
     open fun latestUpdatesFromElement(element: Element) = popularMangaFromElement(element)
 
@@ -83,7 +86,7 @@ abstract class FuzzyDoodle : KeiSource() {
             }
         }.build()
 
-        return popularMangaParse(client.get(url).asJsoup())
+        return popularMangaParse(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     open fun searchMangaSelector() = popularMangaSelector()
@@ -92,14 +95,18 @@ abstract class FuzzyDoodle : KeiSource() {
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.firstOrNull() != "manga" || url.pathSegments.size < 2) return null
-
-        return mangaDetailsParse(client.get(url).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
+        return getMangaUpdate(
+            SManga(url.encodedPath, ""),
+            emptyList(),
+            fetchDetails = true,
+            fetchChapters = false,
+        ).manga().apply { initialized = true }
     }
 
     // filters
     override val supportsFilterFetching get() = true
 
-    override suspend fun fetchFilterData(): JsonElement = parseFilters(client.get("$baseUrl/manga").asJsoup()).toJsonElement()
+    override suspend fun fetchFilterData(): JsonElement = parseFilters(client.get("$baseUrl/manga", Fetch.DOCUMENT).asJsoup()).toJsonElement()
 
     protected open fun parseFilters(document: Document) = FilterData(
         types = document.select("select[name=type] > option").map {
@@ -136,56 +143,57 @@ abstract class FuzzyDoodle : KeiSource() {
     }
 
     // details and chapters come from the same page
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
-        return SMangaUpdate(mangaDetailsParse(document), fetchChapterList(document))
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
+        return SMangaUpdate(
+            mangaDetailsParse(document),
+            if (fetchChapters) fetchChapterList(document) else chapters,
+        )
     }
 
     // details
-    protected open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
+    protected open fun mangaDetailsParse(document: Document): SManga {
         val genres = mutableListOf<String>()
-        with(document.selectFirst("main > section > div")!!) {
-            thumbnail_url = selectFirst("div.relative img")?.imgAttr()
-            title = selectFirst("div.flex > h1, div.flex > h2")!!.ownText()
-            genres.addAll(select("div.flex > a.inline-block").eachText())
-            description = buildString {
-                selectFirst("div:has(> p#description)")?.let {
-                    it.selectFirst("span.font-semibold")?.remove()
-                    it.select("#show-more").remove()
-                    append(it.text())
-                }
-                selectFirst("div.flex > h1 + div > span.text-sm, div.flex > h2 + div > span.text-sm")?.text()?.let {
-                    if (it.isNotEmpty()) {
-                        append("\n\n")
-                        append("Alternative Title: ")
-                        append(it)
-                    }
-                }
-            }.trim()
-        }
-        document.selectFirst("div#buttons + div.hidden, div:has(> div#buttons) + div.flex")?.run {
-            status = (getInfo("Status") ?: getInfo("Statut")).parseStatus()
-            artist = (getInfo("Artist") ?: getInfo("المؤلف") ?: getInfo("Artiste")).removePlaceHolder()
-            author = (getInfo("Author") ?: getInfo("الرسام") ?: getInfo("Auteur")).removePlaceHolder()
-            (getInfo("Type") ?: getInfo("النوع"))?.also { genres.add(0, it) }
-        }
-        genre = genres.joinToString()
+        val details = document.selectFirst("main > section > div")!!
+        genres.addAll(details.select("div.flex > a.inline-block").eachText())
+        val info = document.selectFirst("div#buttons + div.hidden, div:has(> div#buttons) + div.flex")
+        val type = info?.run { getInfo("Type") ?: getInfo("النوع") }
+        type?.also { genres.add(0, it) }
+        return SManga(
+            url = getUrlWithoutDomain(document.location()),
+            thumbnailUrl = details.selectFirst("div.relative img")?.imgAttr(),
+            title = details.selectFirst("div.flex > h1, div.flex > h2")!!.ownText(),
+            description = details.selectFirst("div:has(> p#description)")?.let {
+                it.selectFirst("span.font-semibold")?.remove()
+                it.select("#show-more").remove()
+                MarkdownDescription.Builder().description(it.text()).build()
+            },
+            altTitles = listOfNotNull(
+                details.selectFirst("div.flex > h1 + div > span.text-sm, div.flex > h2 + div > span.text-sm")?.text(),
+            ),
+            status = (info?.getInfo("Status") ?: info?.getInfo("Statut")).parseStatus(),
+            artist = (info?.getInfo("Artist") ?: info?.getInfo("المؤلف") ?: info?.getInfo("Artiste")).removePlaceHolder(),
+            author = (info?.getInfo("Author") ?: info?.getInfo("الرسام") ?: info?.getInfo("Auteur")).removePlaceHolder(),
+            genres = genres,
+            originalLanguage = comicTypeLanguage(type),
+        )
     }
 
-    protected open fun String?.parseStatus(): Int {
-        this ?: return SManga.UNKNOWN
+    protected open fun String?.parseStatus(): SManga.Status {
+        this ?: return SManga.Status.UNKNOWN
 
         return when {
-            listOf("ongoing", "مستمر", "en cours").any { contains(it, true) } -> SManga.ONGOING
-            listOf("dropped", "cancelled", "متوقف").any { contains(it, true) } -> SManga.CANCELLED
-            listOf("completed", "مكتمل", "terminé").any { contains(it, true) } -> SManga.COMPLETED
-            listOf("hiatus").any { contains(it, true) } -> SManga.ON_HIATUS
-            else -> SManga.UNKNOWN
+            listOf("ongoing", "مستمر", "en cours").any { contains(it, true) } -> SManga.Status.ONGOING
+            contains("dropped", true) -> SManga.Status.DROPPED
+            listOf("cancelled", "متوقف").any { contains(it, true) } -> SManga.Status.CANCELLED
+            listOf("completed", "مكتمل", "terminé").any { contains(it, true) } -> SManga.Status.COMPLETED
+            listOf("hiatus").any { contains(it, true) } -> SManga.Status.ON_HIATUS
+            else -> SManga.Status.UNKNOWN
         }
     }
 
@@ -205,7 +213,7 @@ abstract class FuzzyDoodle : KeiSource() {
                 addAll(doc.select(chapterListSelector()).map(::chapterFromElement))
                 if (doc.selectFirst(chapterListNextPageSelector()) == null) break
                 page++
-                doc = client.get("$originalUrl?page=$page").asJsoup()
+                doc = client.get("$originalUrl?page=$page", Fetch.DOCUMENT).asJsoup()
             }
         }
 
@@ -215,11 +223,11 @@ abstract class FuzzyDoodle : KeiSource() {
     open fun chapterListSelector() = "div#chapters-list > a[href]"
     protected fun chapterListNextPageSelector() = latestUpdatesNextPageSelector()
 
-    open fun chapterFromElement(element: Element) = SChapter.create().apply {
-        setUrlWithoutDomain(element.absUrl("href"))
-        name = element.selectFirst("#item-title, span")!!.ownText()
-        date_upload = element.selectFirst("span.text-gray-500")?.text().parseRelativeDate()
-    }
+    open fun chapterFromElement(element: Element) = SChapter(
+        url = getUrlWithoutDomain(element.absUrl("href")),
+        name = element.selectFirst("#item-title, span")!!.ownText(),
+        dateUpload = element.selectFirst("span.text-gray-500")?.text().parseRelativeDate(),
+    )
 
     // from madara
     protected open fun String?.parseRelativeDate(): Long {
@@ -245,15 +253,15 @@ abstract class FuzzyDoodle : KeiSource() {
                 cal.apply { add(Calendar.DAY_OF_YEAR, -number) }.timeInMillis
             }
 
-            listOf("week", "sema").any { contains(it, true) } -> {
+            listOf("week", "sema", "sem.").any { contains(it, true) } -> {
                 cal.apply { add(Calendar.WEEK_OF_YEAR, -number) }.timeInMillis
             }
 
-            listOf("month", "mes").any { it in this } -> {
+            listOf("month", "mes", "mois").any { it in this } -> {
                 cal.apply { add(Calendar.MONTH, -number) }.timeInMillis
             }
 
-            listOf("year", "año").any { it in this } -> {
+            listOf("year", "año", " an").any { it in this } -> {
                 cal.apply { add(Calendar.YEAR, -number) }.timeInMillis
             }
 
@@ -263,7 +271,7 @@ abstract class FuzzyDoodle : KeiSource() {
 
     // pages
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         return document.select("div#chapter-container > img").mapIndexed { idx, img ->
             Page(idx, imageUrl = img.imgAttr())
         }

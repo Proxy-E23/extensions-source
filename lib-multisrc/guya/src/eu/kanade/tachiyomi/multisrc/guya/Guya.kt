@@ -7,13 +7,14 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.AppInfo
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import kotlinx.coroutines.CoroutineScope
@@ -49,7 +50,7 @@ abstract class Guya :
     private fun updateScanlators() {
         if (scanlators.isEmpty() && scanlatorsJob?.isActive != true) {
             scanlatorsJob = scope.launch {
-                scanlators = runCatching { client.get("$baseUrl/api/get_all_groups/").parseAs<Map<String, String>>() }
+                scanlators = runCatching { client.get("$baseUrl/api/get_all_groups/", Fetch.XHR).parseAs<Map<String, String>>() }
                     .getOrDefault(emptyMap())
             }
         }
@@ -57,17 +58,17 @@ abstract class Guya :
 
     private suspend fun fetchAllSeries(): Map<String, SeriesDto> {
         updateScanlators()
-        return client.get("$baseUrl/api/get_all_series/").parseAs()
+        return client.get("$baseUrl/api/get_all_series/", Fetch.XHR).parseAs()
     }
 
-    private suspend fun fetchSeries(slug: String): SeriesDetailsDto = client.get("$baseUrl/api/series/$slug/").parseAs()
+    private suspend fun fetchSeries(slug: String): SeriesDetailsDto = client.get("$baseUrl/api/series/$slug/", Fetch.XHR).parseAs()
 
     // Allows sources to limit which series are shown
     protected open fun filterMangas(mangasPage: MangasPage): MangasPage = mangasPage
 
-    override suspend fun getPopularManga(page: Int): MangasPage = filterMangas(parseManga(fetchAllSeries()))
+    override suspend fun getPopularMangaList(page: Int): MangasPage = filterMangas(parseManga(fetchAllSeries()))
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
         val mangas = fetchAllSeries().entries
             .sortedByDescending { it.value.lastUpdated }
             .map { (title, series) -> series.toSManga(title) }
@@ -97,7 +98,7 @@ abstract class Guya :
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/reader/series/${manga.url}/"
 
     // Details and chapters come from the same response
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -113,8 +114,8 @@ abstract class Guya :
         val series = fetchSeries(chapter.url.split("/")[0])
         val chapterNum = chapter.name.split(" - ")[0]
         val chapterDto = series.chapters.getValue(chapterNum)
-        val scanlator = series.groups.entries.firstOrNull { it.value == chapter.scanlator }?.key
-            ?: chapter.scanlator.orEmpty()
+        val scanlator = series.groups.entries.firstOrNull { it.value == chapter.scanlators.firstOrNull() }?.key
+            ?: chapter.scanlators.firstOrNull().orEmpty()
 
         return chapterDto.groups.getValue(scanlator).mapIndexed { i, filename ->
             Page(i + 1, imageUrl = pageBuilder(series.slug, chapterDto.folder, filename, scanlator))
@@ -153,12 +154,12 @@ abstract class Guya :
                 for (groupNum in chapterDto.groups.keys) {
                     val chapter = SChapter.create()
 
-                    chapter.scanlator = series.groups[groupNum]
+                    chapter.scanlators = listOfNotNull(series.groups[groupNum])
                     chapterDto.releaseDate?.get(groupNum)?.let {
-                        chapter.date_upload = it * 1000
+                        chapter.dateUpload = it * 1000
                     }
                     chapter.name = chapterNum + " - " + chapterDto.title
-                    chapter.chapter_number = chapterNum.toFloat()
+                    chapter.chapterNumber = chapterNum.toFloat()
                     chapter.url = "${manga.url}/$chapterNum"
                     chapterList.add(chapter)
                 }
@@ -177,7 +178,7 @@ abstract class Guya :
         it.author = author
         it.description = description?.cleanDescription()
         it.url = slug
-        it.thumbnail_url = cover?.toCoverUrl()
+        it.thumbnailUrl = cover?.toCoverUrl()
     }
 
     private fun SeriesDetailsDto.toSManga(): SManga = SManga.create().also {
@@ -186,7 +187,7 @@ abstract class Guya :
         it.author = author
         it.description = description?.cleanDescription()
         it.url = slug
-        it.thumbnail_url = cover?.toCoverUrl()
+        it.thumbnailUrl = cover?.toCoverUrl()
     }
 
     private fun String.cleanDescription(): String {
@@ -199,6 +200,7 @@ abstract class Guya :
 
     private fun String.toCoverUrl(): String? = when {
         startsWith("http") -> this
+        startsWith("/") -> "$baseUrl$this"
         isNotEmpty() -> "$baseUrl/$this"
         else -> null
     }
@@ -208,10 +210,10 @@ abstract class Guya :
 
         // Get the scanlator info based on group ranking; do it first since we need it later
         val firstGroupId = getBestScanlator(json.groups.keys, sort)
-        chapter.scanlator = series.groups[firstGroupId] ?: firstGroupId
-        chapter.date_upload = json.releaseDate!!.getValue(firstGroupId) * 1000
+        chapter.scanlators = listOf(series.groups[firstGroupId] ?: firstGroupId)
+        chapter.dateUpload = json.releaseDate!!.getValue(firstGroupId) * 1000
         chapter.name = num + " - " + json.title
-        chapter.chapter_number = num.toFloat()
+        chapter.chapterNumber = num.toFloat()
         chapter.url = "${series.slug}/$num"
 
         return chapter

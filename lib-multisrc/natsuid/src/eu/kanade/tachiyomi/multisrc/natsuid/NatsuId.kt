@@ -1,15 +1,15 @@
 package eu.kanade.tachiyomi.multisrc.natsuid
 
-import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstance
 import keiyoushi.utils.firstInstanceOrNull
@@ -19,8 +19,6 @@ import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonString
 import keiyoushi.utils.tryParse
 import keiyoushi.utils.tryParseDateTime
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonElement
@@ -40,9 +38,9 @@ abstract class NatsuId : KeiSource() {
     protected open val dateFormat: DateTimeFormatter? = null
 
     // Popular + Latest
-    override suspend fun getPopularManga(page: Int) = getSearchMangaList(page, "", SortFilter.popular)
+    override suspend fun getPopularMangaList(page: Int) = getSearchMangaList(page, "", SortFilter.popular)
 
-    override suspend fun getLatestUpdates(page: Int) = getSearchMangaList(page, "", SortFilter.latest)
+    override suspend fun getLatestMangaList(page: Int) = getSearchMangaList(page, "", SortFilter.latest)
 
     // Search
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
@@ -54,7 +52,7 @@ abstract class NatsuId : KeiSource() {
             .addQueryParameter("_embed", null)
             .build()
 
-        val response = client.get(url)
+        val response = client.get(url, Fetch.XHR)
         val manga = response.parseAs<List<Manga>>(transform = ::transformJsonResponse)[0]
 
         if (manga.isNovel) error("Novels are not supported")
@@ -97,7 +95,7 @@ abstract class NatsuId : KeiSource() {
             addFormDataPart("query", query.trim())
         }.build()
 
-        return parseSearchManga(client.post(url, body))
+        return parseSearchManga(client.post(url, Fetch.XHR, body))
     }
 
     protected open suspend fun parseSearchManga(response: Response): MangasPage {
@@ -116,7 +114,7 @@ abstract class NatsuId : KeiSource() {
             addQueryParameter("_embed", null)
         }.build()
 
-        val details = client.get(url)
+        val details = client.get(url, Fetch.XHR)
             .parseAs<List<Manga>>(transform = ::transformJsonResponse)
             .filterNot { it.isNovel }
             .associateBy { it.slug }
@@ -137,6 +135,7 @@ abstract class NatsuId : KeiSource() {
         nonce ?: run {
             val response = client.get(
                 "$baseUrl/wp-admin/admin-ajax.php?type=search_form&action=get_nonce",
+                Fetch.XHR,
             )
 
             Jsoup.parseBodyFragment(response.body.string())
@@ -154,27 +153,28 @@ abstract class NatsuId : KeiSource() {
 
     override fun getMangaUrl(manga: SManga) = "$baseUrl/manga/${manga.slug()}/"
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         val mangaId = manga.id() ?: run {
             // Network fallback
-            client.get(getMangaUrl(manga)).asJsoup()
+            client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
                 .selectFirst("#gallery-list")!!.attr("hx-get")
                 .substringAfter("manga_id=")
                 .substringBefore("&")
         }
 
-        val mangaDeferred = async { if (fetchDetails) getMangaDetails(mangaId) else manga }
-        val chaptersDeferred = async { if (fetchChapters) getChapterList(mangaId) else chapters }
-        SMangaUpdate(mangaDeferred.await(), chaptersDeferred.await())
+        return SMangaUpdate(
+            manga = { if (fetchDetails) getMangaDetails(mangaId) else manga },
+            chapters = { if (fetchChapters) getChapterList(mangaId) else chapters },
+        )
     }
 
     protected open suspend fun getMangaDetails(mangaId: String): SManga {
-        val response = client.get("$baseUrl/wp-json/wp/v2/manga/$mangaId?_embed")
+        val response = client.get("$baseUrl/wp-json/wp/v2/manga/$mangaId?_embed", Fetch.XHR)
         val manga = response.parseAs<Manga>(transform = ::transformJsonResponse)
         return manga.toSManga()
     }
@@ -191,14 +191,14 @@ abstract class NatsuId : KeiSource() {
     protected open val chapterDateAttribute = "datetime"
 
     protected open suspend fun getChapterList(mangaId: String): List<SChapter> {
-        val response = client.get(chapterListUrl(mangaId))
+        val response = client.get(chapterListUrl(mangaId), Fetch.XHR)
         val document = Jsoup.parseBodyFragment(response.body.string(), baseUrl)
 
         return document.select(chapterListSelector).map {
             SChapter.create().apply {
                 setUrlWithoutDomain(it.absUrl("href"))
                 name = it.selectFirst(chapterNameSelector)!!.ownText()
-                date_upload = (
+                dateUpload = (
                     it.selectFirst(chapterDateSelector)?.attr(chapterDateAttribute)
                         ?.parseDate() ?: 0L
                     )
@@ -207,10 +207,10 @@ abstract class NatsuId : KeiSource() {
     }
 
     // Pages
-    protected open val pageListSelector = "main .relative section > img"
+    protected open val pageListSelector = "section[data-image-data] img"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
 
         return document.select(pageListSelector).mapIndexed { idx, img ->
             Page(idx, imageUrl = img.absUrl("src"))
@@ -222,7 +222,7 @@ abstract class NatsuId : KeiSource() {
 
     override suspend fun fetchFilterData(): JsonElement {
         val url = "$baseUrl/wp-json/wp/v2/genre?per_page=100&page=1&orderby=count&order=desc"
-        val response = client.get(url)
+        val response = client.get(url, Fetch.XHR)
         return response.parseAs<List<Term>>(transform = ::transformJsonResponse).toJsonElement()
     }
 

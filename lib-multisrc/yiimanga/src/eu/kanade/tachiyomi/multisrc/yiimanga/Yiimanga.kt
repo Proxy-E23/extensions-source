@@ -2,13 +2,14 @@ package eu.kanade.tachiyomi.multisrc.yiimanga
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.ownTextOrNull
@@ -38,15 +39,15 @@ abstract class Yiimanga : KeiSource() {
 
     // ============================== Popular ===============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val path = popularPath ?: return getLatestUpdates(page)
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val path = popularPath ?: return getLatestMangaList(page)
         val url = listUrl(path, page = page).addQueryParameter("order", "views").build()
-        return mangaListParse(client.get(url).asJsoup())
+        return mangaListParse(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = mangaListParse(client.get(listUrl(page = page).build()).asJsoup())
+    override suspend fun getLatestMangaList(page: Int): MangasPage = mangaListParse(client.get(listUrl(page = page).build(), Fetch.DOCUMENT).asJsoup())
 
     // =============================== Search ===============================
 
@@ -59,10 +60,10 @@ abstract class Yiimanga : KeiSource() {
                 .build()
         } else {
             val genre = filters.firstInstanceOrNull<GenreFilter>()?.slug.orEmpty()
-            if (genre.isEmpty()) return getLatestUpdates(page)
+            if (genre.isEmpty()) return getLatestMangaList(page)
             genreUrl(genre, page)
         }
-        return mangaListParse(client.get(url).asJsoup())
+        return mangaListParse(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     protected open fun genreUrl(genre: String, page: Int): HttpUrl = listUrl("genre", genre, page = page).build()
@@ -80,7 +81,7 @@ abstract class Yiimanga : KeiSource() {
                 val link = element.selectFirst(".latest-right a:has(h3, h4), .item-title a")!!
                 setUrlWithoutDomain(link.absUrl("href"))
                 title = link.text()
-                thumbnail_url = element.selectFirst(".latest-left img, .item-img img")?.absUrl("src")
+                thumbnailUrl = element.selectFirst(".latest-left img, .item-img img")?.absUrl("src")
             }
         },
         hasNextPage = document.selectFirst("#pagination li.next a") != null,
@@ -92,43 +93,41 @@ abstract class Yiimanga : KeiSource() {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.firstOrNull() != mangaPath) return null
         val slug = url.pathSegments.getOrNull(1)?.takeIf { it.isNotEmpty() } ?: return null
         val manga = SManga.create().apply { this.url = "/$mangaPath/$slug/" }
-        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga
+        return getMangaUpdate(manga, emptyList(), fetchDetails = true, fetchChapters = false).manga()
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(mangaDetailsParse(document).apply { url = manga.url }, chapterListParse(document))
     }
 
     private fun mangaDetailsParse(document: Document) = SManga.create().apply {
         title = document.selectFirst("h1.main-info-title, .post-title h1, .manga-detail .info h1")!!.text()
-        thumbnail_url = document.selectFirst("img.img-cover, .summary_image img, .manga-detail .poster img")?.absUrl("src")
+        thumbnailUrl = document.selectFirst("img.img-cover, .summary_image img, .manga-detail .poster img")?.absUrl("src")
         author = document.info("Author(s)", "Author", "Autores")?.names()
         artist = document.info("Artist(s)", "Artist", "Artistas")?.names()
-        genre = document.info("Genres", "Genre(s)", "Géneros")?.names()
+        genres = document.info("Genres", "Genre(s)", "Géneros")?.nameList().orEmpty()
         val statusText = document.info("Status", "Estado") ?: document.selectFirst(".manga-detail .info p.type")
         status = when (statusText?.text()?.lowercase()) {
-            "ongoing" -> SManga.ONGOING
-            "completed" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
-        val synopsis = document.selectFirst(".short-desc-content, .dsct, .description-summary")?.let { block ->
+        description = document.selectFirst(".short-desc-content, .dsct, .description-summary")?.let { block ->
             block.select("p, li").ifEmpty { listOf(block) }
                 .mapNotNull { it.textOrNull() }
                 .joinToString("\n\n")
                 .takeIf { it.isNotEmpty() }
         }
-        val altNames = document.info("Alternative")?.textOrNull()
-            ?: document.selectFirst(".main-info-list li > h4, .manga-detail .info h6")?.textOrNull()
-        description = listOfNotNull(
-            synopsis,
-            altNames?.let { "Alternative names: $it" },
-        ).joinToString("\n\n").takeIf { it.isNotEmpty() }
+        altTitles = listOfNotNull(
+            document.info("Alternative")?.textOrNull()
+                ?: document.selectFirst(".main-info-list li > h4, .manga-detail .info h6")?.textOrNull(),
+        )
     }
 
     private fun Document.info(vararg labels: String): Element? {
@@ -139,10 +138,12 @@ abstract class Yiimanga : KeiSource() {
     }
 
     // Links on .info-item rows carry their own comma in a nested span
-    private fun Element.names(): String? {
+    private fun Element.names(): String? = nameList().joinToString().takeIf { it.isNotEmpty() }
+
+    private fun Element.nameList(): List<String> {
         val links = select("a")
-        val names = if (links.isEmpty()) listOf(textOrNull()) else links.map { it.ownTextOrNull() }
-        return names.filterNotNull().joinToString().takeIf { it.isNotEmpty() }
+        if (links.isEmpty()) return text().split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        return links.mapNotNull { it.ownTextOrNull() }
     }
 
     // ============================== Chapters ==============================
@@ -151,19 +152,19 @@ abstract class Yiimanga : KeiSource() {
         SChapter.create().apply {
             setUrlWithoutDomain(element.selectFirst("a[href]")!!.absUrl("href"))
             name = element.selectFirst(".chapter-name, .item a > span:first-child")!!.text()
-            date_upload = dateFormat.tryParseDate(element.selectFirst(".ct-update, .chapter-time, .item a > span:nth-child(2)")?.text())
+            dateUpload = dateFormat.tryParseDate(element.selectFirst(".ct-update, .chapter-time, .item a > span:nth-child(2)")?.text())
         }
     }
 
     // =============================== Pages ================================
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> = client.get(getChapterUrl(chapter)).asJsoup()
+    override suspend fun getPageList(chapter: SChapter): List<Page> = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         .select(".reading-content img, .read-content img")
         .mapIndexed { index, element -> Page(index, imageUrl = element.absUrl("src")) }
 
     // =============================== Filters ==============================
 
-    override suspend fun fetchFilterData(): JsonElement = client.get(baseUrl).asJsoup()
+    override suspend fun fetchFilterData(): JsonElement = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
         .select(".genre-list a, a.item-nav[href*=/genre/], a.item-nav-mb[href*=/genre/]")
         .map { it.text() to it.absUrl("href").toHttpUrl().pathSegments[1] }
         .distinctBy { it.second }

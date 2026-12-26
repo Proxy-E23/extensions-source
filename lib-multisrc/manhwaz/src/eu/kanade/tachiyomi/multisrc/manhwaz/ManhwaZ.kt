@@ -2,14 +2,15 @@ package eu.kanade.tachiyomi.multisrc.manhwaz
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.lib.i18n.Intl
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.firstInstanceOrNull
 import keiyoushi.utils.parseAs
@@ -58,8 +59,8 @@ abstract class ManhwaZ : KeiSource() {
 
     // ============================== Popular ======================================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val response = client.get(baseUrl)
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val response = client.get(baseUrl, Fetch.DOCUMENT)
         return parseMangaPage(response, popularMangaSelector(), ::popularMangaFromElement, hasNextPage = false)
     }
 
@@ -70,13 +71,13 @@ abstract class ManhwaZ : KeiSource() {
             title = it.text()
             setUrlWithoutDomain(it.attr("href"))
         }
-        thumbnail_url = element.selectFirst(".img-item img")?.imgAttr()
+        thumbnailUrl = element.selectFirst(".img-item img")?.imgAttr()
     }
 
     // ============================== Latest ======================================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val response = client.get("$baseUrl/?page=$page")
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val response = client.get("$baseUrl/?page=$page", Fetch.DOCUMENT)
         return parseMangaPage(response, latestUpdatesSelector(), ::latestUpdatesFromElement)
     }
 
@@ -87,7 +88,7 @@ abstract class ManhwaZ : KeiSource() {
             title = it.text()
             setUrlWithoutDomain(it.attr("href"))
         }
-        thumbnail_url = element.selectFirst(".item-thumb img")?.imgAttr()
+        thumbnailUrl = element.selectFirst(".item-thumb img")?.imgAttr()
     }
 
     protected open fun latestUpdatesNextPageSelector(): String? = "ul.pager a[rel=next]"
@@ -123,7 +124,7 @@ abstract class ManhwaZ : KeiSource() {
             }.build()
         }
 
-        val response = client.get(url)
+        val response = client.get(url, Fetch.DOCUMENT)
         return parseMangaPage(response, searchMangaSelector(), ::searchMangaFromElement)
     }
 
@@ -133,13 +134,13 @@ abstract class ManhwaZ : KeiSource() {
 
     // ============================== Details ======================================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val response = client.get(getMangaUrl(manga))
+        val response = client.get(getMangaUrl(manga), Fetch.DOCUMENT)
         val document = response.asJsoup()
         return SMangaUpdate(
             manga = parseMangaDetails(document),
@@ -155,13 +156,13 @@ abstract class ManhwaZ : KeiSource() {
         title = document.selectFirst("div.post-title h1")!!.text()
         author = document.selectFirst("div.summary-heading:contains($mangaDetailsAuthorHeading) + div.summary-content")?.text()
         description = document.selectFirst("div.summary__content")?.text()
-        genre = document.select("div.genres-content a[rel=tag]").joinToString { it.text() }
+        genres = document.select("div.genres-content a[rel=tag]").map { it.text() }
         status = when {
-            ongoingStatusList.any { statusText.contains(it, ignoreCase = true) } -> SManga.ONGOING
-            completedStatusList.any { statusText.contains(it, ignoreCase = true) } -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            ongoingStatusList.any { statusText.contains(it, ignoreCase = true) } -> SManga.Status.ONGOING
+            completedStatusList.any { statusText.contains(it, ignoreCase = true) } -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
-        thumbnail_url = document.selectFirst("div.summary_image img")?.imgAttr()
+        thumbnailUrl = document.selectFirst("div.summary_image img")?.imgAttr()
     }
 
     private val ongoingStatusList = listOf("ongoing", "đang ra")
@@ -177,7 +178,7 @@ abstract class ManhwaZ : KeiSource() {
             }
 
             element.selectFirst("span.chapter-release-date")?.text()?.let { date: String ->
-                date_upload = parseRelativeDate(date)
+                dateUpload = parseRelativeDate(date)
             }
         }
     }
@@ -186,7 +187,7 @@ abstract class ManhwaZ : KeiSource() {
 
     // ============================== Pages ======================================
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> = parsePageList(client.get(getChapterUrl(chapter)).asJsoup())
+    override suspend fun getPageList(chapter: SChapter): List<Page> = parsePageList(client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup())
 
     protected open fun pageListSelector(): String = "div.page-break img"
 
@@ -199,7 +200,7 @@ abstract class ManhwaZ : KeiSource() {
     override val supportsFilterFetching get() = true
 
     override suspend fun fetchFilterData(): JsonElement {
-        val document = client.get("$baseUrl/genre").asJsoup()
+        val document = client.get("$baseUrl/genre", Fetch.DOCUMENT).asJsoup()
         val genres = document.select(genreListSelector()).map {
             SelectOption(
                 it.ownText(),

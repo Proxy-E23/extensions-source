@@ -2,14 +2,16 @@ package eu.kanade.tachiyomi.multisrc.zmanga
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
+import keiyoushi.utils.comicTypeLanguage
 import keiyoushi.utils.get
 import keiyoushi.utils.string
 import kotlinx.serialization.json.JsonElement
@@ -43,8 +45,8 @@ abstract class ZManga : KeiSource() {
 
     // ============================== Popular ==============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val document = client.get("$baseUrl/$searchPath/${pagePathSegment(page)}?order=popular").asJsoup()
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val document = client.get("$baseUrl/$searchPath/${pagePathSegment(page)}?order=popular", Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(popularMangaSelector()).map { element ->
             popularMangaFromElement(element)
         }
@@ -57,15 +59,15 @@ abstract class ZManga : KeiSource() {
     open fun popularMangaFromElement(element: Element): SManga = SManga.create().apply {
         setUrlWithoutDomain(element.select("div.flexbox2-content a").attr("abs:href"))
         title = element.select("div.flexbox2-title > span").first()!!.text()
-        thumbnail_url = element.select("img").attr("abs:src")
+        thumbnailUrl = element.select("img").attr("abs:src")
     }
 
     open fun popularMangaNextPageSelector() = "div.pagination .next"
 
     // ============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage {
-        val document = client.get("$baseUrl/$searchPath/${pagePathSegment(page)}?order=update").asJsoup()
+    override suspend fun getLatestMangaList(page: Int): MangasPage {
+        val document = client.get("$baseUrl/$searchPath/${pagePathSegment(page)}?order=update", Fetch.DOCUMENT).asJsoup()
         val mangas = document.select(latestUpdatesSelector()).map { element ->
             latestUpdatesFromElement(element)
         }
@@ -85,7 +87,7 @@ abstract class ZManga : KeiSource() {
         val isProjectPage = filters.filterIsInstance<ProjectFilter>().any { it.toUriPart() == "project-filter-on" }
 
         val document = if (query.isBlank() && isProjectPage) {
-            client.get("$baseUrl$projectPageString/page/$page".toHttpUrl()).asJsoup()
+            client.get("$baseUrl$projectPageString/page/$page".toHttpUrl(), Fetch.DOCUMENT).asJsoup()
         } else {
             val url = "$baseUrl/$searchPath/${pagePathSegment(page)}".toHttpUrl().newBuilder()
             url.addQueryParameter("title", query)
@@ -119,7 +121,7 @@ abstract class ZManga : KeiSource() {
                     else -> {}
                 }
             }
-            client.get(url.build()).asJsoup()
+            client.get(url.build(), Fetch.DOCUMENT).asJsoup()
         }
         val mangas = document.select(searchMangaSelector()).map { element ->
             searchMangaFromElement(element)
@@ -138,13 +140,13 @@ abstract class ZManga : KeiSource() {
 
     // ============================== Details ==============================
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(baseUrl + manga.url).asJsoup()
+        val document = client.get(baseUrl + manga.url, Fetch.DOCUMENT).asJsoup()
 
         val updatedManga = mangaDetailsParse(document)
 
@@ -157,36 +159,27 @@ abstract class ZManga : KeiSource() {
 
     open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
         val thumb = document.select("div.series-thumb img")
-        thumbnail_url = thumb.attr("data-lazy-src").takeIf { it.isNotBlank() }
+        thumbnailUrl = thumb.attr("data-lazy-src").takeIf { it.isNotBlank() }
             ?: thumb.attr("abs:src")
         author = document.select(".series-infolist li:contains(Author) span").text()
         artist = document.select(".series-infolist li:contains(Artist) span").text()
         status = parseStatus(document.select(".series-infoz .status").firstOrNull()?.ownText())
         description = document.select("div.series-synops").text()
-        genre = document.select("div.series-genres a").joinToString { it.text() }
+        genres = document.select("div.series-genres a").map { it.text() }
 
         // add series type(manga/manhwa/manhua/other) thinggy to genre
         document.select(seriesTypeSelector).firstOrNull()?.ownText()?.let {
-            if (it.isNotEmpty() && it != "-" && genre?.contains(it, true) != true) {
-                genre = if (genre.isNullOrEmpty()) it else "$genre, $it"
+            if (it.isNotEmpty() && it != "-" && genres.none { genre -> genre.contains(it, true) }) {
+                genres = genres + it
             }
+            originalLanguage = comicTypeLanguage(it)
         }
 
-        // add alternative name to manga description
-        document.select(altNameSelector).firstOrNull()?.ownText()?.let {
-            if (it.isNotEmpty()) {
-                description = if (description.isNullOrEmpty()) {
-                    altName + it
-                } else {
-                    description + "\n\n$altName" + it
-                }
-            }
-        }
+        altTitles = listOfNotNull(document.selectFirst(altNameSelector)?.ownText())
     }
 
     open val seriesTypeSelector = "div.block span.type"
     open val altNameSelector = ".series-title span"
-    open val altName = "Alternative Name: "
 
     // ============================= Chapters ==============================
 
@@ -196,7 +189,7 @@ abstract class ZManga : KeiSource() {
     open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         setUrlWithoutDomain(element.attr("abs:href"))
         name = element.select("span").first()!!.ownText()
-        date_upload = parseDate(element.select("span.date").text())
+        dateUpload = parseDate(element.select("span.date").text())
     }
 
     protected open fun parseDate(dateString: String): Long = try {
@@ -207,7 +200,7 @@ abstract class ZManga : KeiSource() {
 
     // =============================== Pages ===============================
 
-    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(baseUrl + chapter.url).asJsoup())
+    override suspend fun getPageList(chapter: SChapter): List<Page> = pageListParse(client.get(baseUrl + chapter.url, Fetch.DOCUMENT).asJsoup())
 
     open fun pageListParse(document: Document): List<Page> = document.select("div.reader-area img:not(noscript img)").mapIndexed { i, img ->
         val urlStr = img.attr("data-lazy-src").ifBlank { img.attr("src") }.replace("\\", "")
@@ -221,7 +214,7 @@ abstract class ZManga : KeiSource() {
     override val supportsFilterFetching = true
 
     override suspend fun fetchFilterData(): JsonElement {
-        val document = client.get("$baseUrl/$searchPath/").asJsoup()
+        val document = client.get("$baseUrl/$searchPath/", Fetch.DOCUMENT).asJsoup()
         return buildJsonArray {
             document.select("div.custom-checkbox input[name=\"genre[]\"]").forEach { element ->
                 buildJsonObject {
@@ -267,12 +260,12 @@ abstract class ZManga : KeiSource() {
 
     protected fun pagePathSegment(page: Int): String = if (page > 1) "page/$page/" else ""
 
-    private fun parseStatus(status: String?): Int {
-        val lowerCaseStatus = status?.lowercase() ?: return SManga.UNKNOWN
+    private fun parseStatus(status: String?): SManga.Status {
+        val lowerCaseStatus = status?.lowercase() ?: return SManga.Status.UNKNOWN
         return when {
-            lowerCaseStatus.contains("ongoing") -> SManga.ONGOING
-            lowerCaseStatus.contains("completed") -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            lowerCaseStatus.contains("ongoing") -> SManga.Status.ONGOING
+            lowerCaseStatus.contains("completed") -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
     }
 }

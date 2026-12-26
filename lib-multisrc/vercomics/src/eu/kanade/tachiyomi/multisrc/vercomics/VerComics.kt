@@ -2,14 +2,15 @@ package eu.kanade.tachiyomi.multisrc.vercomics
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.asJsoup
 import kotlinx.serialization.json.JsonElement
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -25,8 +26,8 @@ abstract class VerComics : KeiSource() {
     protected open val useSuffixOnSearch = true
 
     // ============================== Popular ==============================
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val response = client.get("$baseUrl/$urlSuffix/page/$page")
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val response = client.get("$baseUrl/$urlSuffix/page/$page", Fetch.DOCUMENT)
         val document = response.asJsoup()
         val mangas = document.select(popularMangaSelector()).map { popularMangaFromElement(it) }
         val hasNextPage = document.selectFirst(popularMangaNextPageSelector()) != null
@@ -41,12 +42,12 @@ abstract class VerComics : KeiSource() {
         element.selectFirst("a.popimg")?.let {
             setUrlWithoutDomain(it.attr("abs:href"))
             title = it.selectFirst("img")?.attr("alt") ?: ""
-            thumbnail_url = it.selectFirst("img:not(noscript img)")?.imgAttr()
+            thumbnailUrl = it.selectFirst("img:not(noscript img)")?.imgAttr()
         }
     }
 
     // ============================== Latest ===============================
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
     // ============================== Search ===============================
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -61,7 +62,7 @@ abstract class VerComics : KeiSource() {
             url.addPathSegments(page.toString())
             url.addQueryParameter("s", query)
 
-            val response = client.get(url.build())
+            val response = client.get(url.build(), Fetch.DOCUMENT)
             return searchMangaParse(response.asJsoup())
         }
 
@@ -80,7 +81,7 @@ abstract class VerComics : KeiSource() {
             }
         }
 
-        val response = client.get(url.build())
+        val response = client.get(url.build(), Fetch.DOCUMENT)
         return searchMangaParse(response.asJsoup())
     }
 
@@ -97,7 +98,11 @@ abstract class VerComics : KeiSource() {
     protected open fun searchMangaFromElement(element: Element) = popularMangaFromElement(element)
 
     // ============================== Details ==============================
-    override suspend fun fetchMangaUpdate(
+    protected open val detailsSelector = "div.tax_post"
+
+    protected open val genreSelector = "div.tax_box:has(div.title:contains(Etiquetas)) a[rel=tag]"
+
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -106,22 +111,22 @@ abstract class VerComics : KeiSource() {
         var sManga = manga
 
         if (fetchDetails) {
-            val response = client.get(baseUrl + manga.url)
+            val response = client.get(baseUrl + manga.url, Fetch.DOCUMENT)
             val document = response.asJsoup()
 
             sManga = SManga.create().apply {
                 url = manga.url
-                document.selectFirst("div.tax_post")?.let {
-                    status = SManga.COMPLETED
-                    update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
-                    val genreList = document.select("div.tax_box:has(div.title:contains(Etiquetas)) a[rel=tag]")
-                    genre = genreList.joinToString { genre ->
-                        val text = genre.text().replaceFirstChar { it.uppercase() }
+                document.selectFirst(detailsSelector)?.let {
+                    status = SManga.Status.COMPLETED
+                    updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+                    val genreList = document.select(genreSelector)
+                    genres = genreList.map { genre ->
+                        val text = genre.text().removePrefix("#").replaceFirstChar { it.uppercase() }
                         val slug = genre.attr("href").substringAfter("$baseUrl/$genreSuffix/").removeSuffix("/")
                         val newPair = Pair(text, slug)
 
-                        if (!genres.contains(newPair)) {
-                            genres += newPair
+                        if (!this@VerComics.genres.contains(newPair)) {
+                            this@VerComics.genres += newPair
                         }
 
                         text
@@ -149,7 +154,7 @@ abstract class VerComics : KeiSource() {
             "div.post-imgs > img"
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val response = client.get(baseUrl + chapter.url)
+        val response = client.get(baseUrl + chapter.url, Fetch.DOCUMENT)
         val document = response.asJsoup()
         return document.select(pageListSelector).mapIndexed { i, img ->
             Page(i, imageUrl = img.imgAttr() ?: img.attr("abs:src"))

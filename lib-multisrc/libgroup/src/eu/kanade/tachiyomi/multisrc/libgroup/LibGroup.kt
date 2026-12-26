@@ -8,22 +8,22 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.head
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.utils.booleanOrNull
 import keiyoushi.utils.getLocalStorage
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
 import keiyoushi.utils.toJsonString
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonElement
@@ -83,7 +83,7 @@ abstract class LibGroup :
 
     private var constants: Constants? = null
 
-    private suspend fun fetchConstants(): Constants = client.get("$apiDomain/api/constants?fields[]=genres&fields[]=tags&fields[]=types&fields[]=scanlateStatus&fields[]=status&fields[]=format&fields[]=ageRestriction&fields[]=imageServers")
+    private suspend fun fetchConstants(): Constants = client.get("$apiDomain/api/constants?fields[]=genres&fields[]=tags&fields[]=types&fields[]=scanlateStatus&fields[]=status&fields[]=format&fields[]=ageRestriction&fields[]=imageServers", Fetch.XHR)
         .parseAs<Data<Constants>>().data
         .also { constants = it }
 
@@ -167,7 +167,7 @@ abstract class LibGroup :
             add("Accept", "application/json")
             add("Authorization", token)
         }.build()
-        client.get("$apiDomain/api/auth/me", headers, ensureSuccess = false).use { response ->
+        client.get("$apiDomain/api/auth/me", headers, Fetch.XHR, ensureSuccess = false).use { response ->
             return when (response.code) {
                 401 -> throw Exception("Попробуйте авторизоваться через WebView🌎︎. Для завершения авторизации может потребоваться перезапустить приложение с полной остановкой.")
                 else -> true
@@ -177,13 +177,13 @@ abstract class LibGroup :
 
     override fun getMangaUrl(manga: SManga): String = "$baseUrl/ru/manga${manga.url}"
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangasPage(client.get("$apiDomain/api/latest-updates?page=$page"))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangasPage(client.get("$apiDomain/api/latest-updates?page=$page", Fetch.XHR))
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
         val url = "$apiDomain/api/manga".toHttpUrl().newBuilder()
             .addQueryParameter("site_id[]", siteId.toString())
             .addQueryParameter("page", page.toString())
-        return parseMangasPage(client.get(url.build()))
+        return parseMangasPage(client.get(url.build(), Fetch.XHR))
     }
 
     private fun parseMangasPage(response: Response): MangasPage {
@@ -195,19 +195,19 @@ abstract class LibGroup :
         return MangasPage(emptyList(), false)
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
+    ): SMangaUpdate {
         // throw exception if old url
         if (!manga.url.contains("--")) throw Exception(urlChangedError(name))
 
-        val details = async { if (fetchDetails) fetchMangaDetails(manga) else manga }
-        val chapterList = async { if (fetchChapters) fetchChapterList(manga) else chapters }
-
-        SMangaUpdate(details.await(), chapterList.await())
+        return SMangaUpdate(
+            manga = { if (fetchDetails) fetchMangaDetails(manga) else manga },
+            chapters = { if (fetchChapters) fetchChapterList(manga) else chapters },
+        )
     }
 
     private suspend fun fetchMangaDetails(manga: SManga): SManga {
@@ -226,7 +226,7 @@ abstract class LibGroup :
             .addQueryParameter("fields[]", "status_id")
             .addQueryParameter("fields[]", "artists")
 
-        return client.get(url.build()).parseAs<Data<Manga>>().data.toSManga(isEng())
+        return client.get(url.build(), Fetch.XHR).parseAs<Data<Manga>>().data.toSManga(isEng())
     }
 
     override fun getChapterUrl(chapter: SChapter): String {
@@ -240,11 +240,11 @@ abstract class LibGroup :
         return "$baseUrl/ru/$slugUrl/read/v$volume/c$number?$branchStr$userStr"
     }
 
-    private suspend fun getDefaultBranch(id: String): List<Branch> = client.get("$apiDomain/api/branches/$id").parseAs<Data<List<Branch>>>().data
+    private suspend fun getDefaultBranch(id: String): List<Branch> = client.get("$apiDomain/api/branches/$id", Fetch.XHR).parseAs<Data<List<Branch>>>().data
 
     private suspend fun fetchChapterList(manga: SManga): List<SChapter> {
         val slugUrl = manga.url.removePrefix("/")
-        val chaptersData = client.get("$apiDomain/api/manga${manga.url}/chapters").parseAs<Data<List<Chapter>>>()
+        val chaptersData = client.get("$apiDomain/api/manga${manga.url}/chapters", Fetch.XHR).parseAs<Data<List<Chapter>>>()
             .also { if (it.data.isEmpty()) return emptyList() }
         val sortingList = preferences.getString(SORTING_PREF, "ms_mixing")
         val defaultBranchId = if ((sortingList == "ms_mixing") && (chaptersData.data.getBranchCount() > 1)) {
@@ -280,9 +280,9 @@ abstract class LibGroup :
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         // throw exception if old url
         if (!chapter.url.contains("--")) throw Exception(urlChangedError(name))
-        if (chapter.name.contains("$$")) throw Exception("Глава не куплена")
+        if (chapter.memo["locked"]?.booleanOrNull == true) throw Exception("Глава не куплена")
 
-        return client.get("$apiDomain/api/manga${chapter.url}").parseAs<Data<Pages>>().data
+        return client.get("$apiDomain/api/manga${chapter.url}", Fetch.XHR).parseAs<Data<Pages>>().data
             .toPageList()
             .sortedBy { it.index }
     }
@@ -305,13 +305,13 @@ abstract class LibGroup :
         return "$server${page.url}"
     }
 
-    override fun imageRequest(page: Page): Request = super.imageRequest(page).newBuilder()
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
         .headers(imageHeader())
         .build()
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         val titleId = url.pathSegments.getOrNull(2)?.takeIf { it.isNotEmpty() } ?: return null
-        return client.get("$apiDomain/api/manga/$titleId").parseAs<Data<MangaShort>>().data.toSManga(isEng())
+        return client.get("$apiDomain/api/manga/$titleId", Fetch.XHR).parseAs<Data<MangaShort>>().data.toSManga(isEng())
     }
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -393,7 +393,7 @@ abstract class LibGroup :
                 else -> {}
             }
         }
-        return parseMangasPage(client.get(url.build()))
+        return parseMangasPage(client.get(url.build(), Fetch.XHR))
     }
 
     // Filters
@@ -547,8 +547,8 @@ abstract class LibGroup :
         val domainApiPref = ListPreference(screen.context).apply {
             key = API_DOMAIN_PREF
             title = API_DOMAIN_TITLE
-            entries = arrayOf("Основной (api.cdnlibs.org)", "Резервный (api2.mangalib.me)", "Резервный (hapi.hentaicdn.org)", "Резервный (api.imglib.info)")
-            entryValues = arrayOf(API_DOMAIN_DEFAULT, "https://api2.mangalib.me", "https://hapi.hentaicdn.org", "https://api.imglib.info")
+            entries = arrayOf("Основной (api.cdnlibs.org)", "Резервный (api.mangalib.me)", "Резервный (api.cdnrulib.link)", "Резервный (api2.mangalib.me)", "Резервный (hapi.hentaicdn.org)", "Резервный (api.imglib.info)")
+            entryValues = arrayOf(API_DOMAIN_DEFAULT, "https://api.mangalib.me", "https://api.cdnrulib.link", "https://api2.mangalib.me", "https://hapi.hentaicdn.org", "https://api.imglib.info")
             summary = "%s" +
                 "\n\nВыбор домена API, используемого для работы приложения." +
                 "\n\nПо умолчанию «Официальное приложение»" +
@@ -564,7 +564,7 @@ abstract class LibGroup :
         val paidChapterDisplayPref = androidx.preference.CheckBoxPreference(screen.context).apply {
             key = PAID_CHAPTER_DISPLAY_PREF // This key links to SharedPreferences
             title = PAID_CHAPTER_DISPLAY_TITLE
-            summary = "Показывает не купленные главы и отмечает их $$ (может вызвать ошибки при обновлении/автозагрузке)"
+            summary = "Показывает не купленные главы (может вызвать ошибки при обновлении/автозагрузке)"
             setDefaultValue(false) // Default value when no saved value exists
         }
 

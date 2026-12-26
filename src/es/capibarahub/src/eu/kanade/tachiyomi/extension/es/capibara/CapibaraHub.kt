@@ -5,15 +5,16 @@ import androidx.preference.PreferenceScreen
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
 import keiyoushi.annotation.Source
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
@@ -97,13 +98,13 @@ abstract class CapibaraHub :
     }
 
     // ── Popular / Últimas ─────────────────────────────────────────────────────
-    override suspend fun getPopularManga(page: Int): MangasPage = parseMangaList(
+    override suspend fun getPopularMangaList(page: Int): MangasPage = parseMangaList(
         "$apiUrl/api/manga-custom?page=$page&limit=$PAGE_LIMIT&order=popular".toHttpUrl(),
         page,
         headers,
     )
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangaList(
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangaList(
         "$apiUrl/api/manga-custom?page=$page&limit=$PAGE_LIMIT&order=latest".toHttpUrl(),
         page,
         headers,
@@ -133,7 +134,7 @@ abstract class CapibaraHub :
     }
 
     private suspend fun parseMangaList(url: HttpUrl, page: Int, requestHeaders: Headers): MangasPage {
-        val result = client.get(url, requestHeaders).parseAs<MangaListResponse>(json)
+        val result = client.get(url, requestHeaders, Fetch.XHR).parseAs<MangaListResponse>(json)
         val mangas = result.data.items
             .filter { filterNsfw(it.isNSFW || it.organization.isNSFW) }
             .map { it.toSManga() }
@@ -169,7 +170,7 @@ abstract class CapibaraHub :
                 .apply { if (includeNsfw) addQueryParameter("includeNSFW", "true") }
                 .build()
 
-            val result = client.get(url, headers)
+            val result = client.get(url, Fetch.XHR)
                 .parseAs<ScanListResponse>(json)
                 .data
 
@@ -209,7 +210,7 @@ abstract class CapibaraHub :
     }
 
     // ── Detalle + capítulos ───────────────────────────────────────────────────
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
@@ -220,7 +221,7 @@ abstract class CapibaraHub :
         val orgSlug = parts[1]
 
         if (orgSlug == "joint") {
-            val item = client.get("$apiUrl/api/joint/$mangaSlug", headers)
+            val item = client.get("$apiUrl/api/joint/$mangaSlug", Fetch.XHR)
                 .parseAs<JointDetailResponse>(json)
                 .data
 
@@ -231,7 +232,7 @@ abstract class CapibaraHub :
             return SMangaUpdate(item.toSManga(), chapterList)
         }
 
-        val item = client.get("$apiUrl/api/manga-custom/$mangaSlug", orgHeaders(orgSlug))
+        val item = client.get("$apiUrl/api/manga-custom/$mangaSlug", orgHeaders(orgSlug), Fetch.XHR)
             .parseAs<MangaDetailResponse>(json)
             .data
 
@@ -261,9 +262,9 @@ abstract class CapibaraHub :
         val chapterNumber = parts[3]
 
         val response = if (orgSlug == "joint") {
-            client.get("$apiUrl/api/joint/$mangaSlug/chapter/$chapterNumber/pages", headers, ensureSuccess = false)
+            client.get("$apiUrl/api/joint/$mangaSlug/chapter/$chapterNumber/pages", headers, Fetch.XHR, ensureSuccess = false)
         } else {
-            client.get("$apiUrl/api/manga-custom/$mangaSlug/chapter/$chapterNumber/pages", orgHeaders(orgSlug), ensureSuccess = false)
+            client.get("$apiUrl/api/manga-custom/$mangaSlug/chapter/$chapterNumber/pages", orgHeaders(orgSlug), Fetch.XHR, ensureSuccess = false)
         }
 
         val code = response.code
@@ -309,21 +310,22 @@ abstract class CapibaraHub :
 
     private fun formatNumber(n: Float): String = if (n == n.toLong().toFloat()) n.toLong().toString() else n.toString()
 
-    private fun ChapterSummaryDto.toSChapter(chapterUrl: String) = SChapter.create().apply {
-        url = chapterUrl
+    private fun ChapterSummaryDto.toSChapter(chapterUrl: String) = SChapter(
+        url = chapterUrl,
         name = buildString {
             append("Cap. ${formatNumber(number)}")
             if (!title.isNullOrBlank()) append(" - $title")
-        }
-        date_upload = releasedAt?.let { parseDate(it) } ?: 0L
-        chapter_number = number
-    }
+        },
+        number = number.toString().toDouble(),
+        dateUpload = releasedAt?.let { parseDate(it) } ?: 0L,
+    )
 
     // SManga.url normal = mangaGlobalSlug/orgSlug/mangaCustomId
-    private fun MangaItemDto.toSManga() = SManga.create().apply {
-        url = "${manga.slug}/${organization.slug}/$id"
-        title = this@toSManga.title
-        thumbnail_url = imageUrl
+    private fun MangaItemDto.toSManga() = SManga(
+        url = "${manga.slug}/${organization.slug}/$id",
+        title = title,
+    ).apply {
+        thumbnailUrl = imageUrl
         description = (this@toSManga.description ?: shortDescription)?.trim()
         author = manga.authors
             .filter { it.shortDescription?.lowercase() == "autor" }
@@ -331,14 +333,11 @@ abstract class CapibaraHub :
             .ifEmpty { manga.authors.joinToString(", ") { it.name } }
             .ifEmpty { null }
         artist = organization.name
-        genre = buildList {
-            manga.demography?.name?.let { add(it) }
-            genres.forEach { add(it.name) }
-        }.joinToString(", ").ifEmpty { null }
+        genres = listOfNotNull(manga.demography?.name) + this@toSManga.genres.map { it.name }
         status = when (this@toSManga.status) {
-            "ongoing" -> SManga.ONGOING
-            "completed", "finished" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed", "finished" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
     }
 
@@ -348,10 +347,11 @@ abstract class CapibaraHub :
     }
 
     // SManga.url joint = mangaSlug/joint/jointId
-    private fun JointItemDto.toSManga() = SManga.create().apply {
-        url = "$slug/joint/$id"
-        title = this@toSManga.title
-        thumbnail_url = imageUrl
+    private fun JointItemDto.toSManga() = SManga(
+        url = "$slug/joint/$id",
+        title = title,
+    ).apply {
+        thumbnailUrl = imageUrl
         description = (this@toSManga.description ?: shortDescription)?.trim()
         author = manga.authors
             .filter { it.shortDescription?.lowercase() == "autor" }
@@ -359,13 +359,11 @@ abstract class CapibaraHub :
             .ifEmpty { manga.authors.joinToString(", ") { it.name } }
             .ifEmpty { null }
         artist = members.joinToString(", ") { it.organization.name }.ifEmpty { null }
-        genre = buildList {
-            manga.demography?.name?.let { add(it) }
-        }.joinToString(", ").ifEmpty { null }
+        genres = listOfNotNull(manga.demography?.name)
         status = when (this@toSManga.status) {
-            "ongoing" -> SManga.ONGOING
-            "completed", "finished" -> SManga.COMPLETED
-            else -> SManga.UNKNOWN
+            "ongoing" -> SManga.Status.ONGOING
+            "completed", "finished" -> SManga.Status.COMPLETED
+            else -> SManga.Status.UNKNOWN
         }
     }
 

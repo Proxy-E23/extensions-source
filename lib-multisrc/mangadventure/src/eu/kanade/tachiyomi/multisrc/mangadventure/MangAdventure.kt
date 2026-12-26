@@ -3,16 +3,15 @@ package eu.kanade.tachiyomi.multisrc.mangadventure
 import android.os.Build.VERSION
 import eu.kanade.tachiyomi.AppInfo
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.parseAs
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.serialization.json.JsonElement
 import okhttp3.Headers
 import okhttp3.HttpUrl
@@ -21,6 +20,7 @@ import okhttp3.Response
 
 /** MangAdventure base source. */
 abstract class MangAdventure : KeiSource() {
+
     /** The site's manga categories. */
     protected open val categories = DEFAULT_CATEGORIES
 
@@ -44,9 +44,9 @@ abstract class MangAdventure : KeiSource() {
 
     override fun Headers.Builder.configureHeaders() = set("User-Agent", userAgent)
 
-    override suspend fun getLatestUpdates(page: Int) = parseMangasPage(client.get("$apiUrl/series?page=$page&sort=-latest_upload"))
+    override suspend fun getLatestMangaList(page: Int) = parseMangasPage(client.get("$apiUrl/series?page=$page&sort=-latest_upload", Fetch.XHR))
 
-    override suspend fun getPopularManga(page: Int) = parseMangasPage(client.get("$apiUrl/series?page=$page&sort=-views"))
+    override suspend fun getPopularMangaList(page: Int) = parseMangasPage(client.get("$apiUrl/series?page=$page&sort=-views", Fetch.XHR))
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.size < 2) return null
@@ -62,27 +62,26 @@ abstract class MangAdventure : KeiSource() {
             }
         }.build()
 
-        return parseMangasPage(client.get(url))
+        return parseMangasPage(client.get(url, Fetch.XHR))
     }
 
     private fun parseMangasPage(response: Response) = response.parseAs<Paginator<Series>>().let {
         MangasPage(it.map(::mangaFromJSON), !it.last)
     }
 
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
-    ): SMangaUpdate = coroutineScope {
-        val details = async { if (fetchDetails) fetchManga(manga.url) else manga }
-        val chapterList = async { if (fetchChapters) fetchChapterList(manga) else chapters }
-        SMangaUpdate(details.await(), chapterList.await())
-    }
+    ): SMangaUpdate = SMangaUpdate(
+        manga = { if (fetchDetails) fetchManga(manga.url) else manga },
+        chapters = { if (fetchChapters) fetchChapterList(manga) else chapters },
+    )
 
-    private suspend fun fetchManga(slug: String) = mangaFromJSON(client.get("$apiUrl/series/$slug").parseAs<Series>())
+    private suspend fun fetchManga(slug: String) = mangaFromJSON(client.get("$apiUrl/series/$slug", Fetch.XHR).parseAs<Series>())
 
-    private suspend fun fetchChapterList(manga: SManga) = client.get("$apiUrl/series/${manga.url}/chapters?date_format=timestamp")
+    private suspend fun fetchChapterList(manga: SManga) = client.get("$apiUrl/series/${manga.url}/chapters?date_format=timestamp", Fetch.XHR)
         .parseAs<Results<Chapter>>().map { chapter ->
             SChapter.create().apply {
                 url = chapter.id.toString()
@@ -90,13 +89,14 @@ abstract class MangAdventure : KeiSource() {
                     append(chapter.fullTitle)
                     if (chapter.final) append(" [END]")
                 }
-                chapter_number = chapter.number
-                date_upload = chapter.published.toLong()
-                scanlator = chapter.groups.joinToString()
+                volume = chapter.volume
+                number = chapter.number
+                dateUpload = chapter.published.toLong()
+                scanlators = chapter.groups
             }
         }
 
-    override suspend fun getPageList(chapter: SChapter) = client.get("$apiUrl/chapters/${chapter.url}/pages?track=true")
+    override suspend fun getPageList(chapter: SChapter) = client.get("$apiUrl/chapters/${chapter.url}/pages?track=true", Fetch.XHR)
         .parseAs<Results<MAPage>>().map { page ->
             Page(page.number, imageUrl = page.image)
         }
@@ -117,27 +117,21 @@ abstract class MangAdventure : KeiSource() {
     private fun mangaFromJSON(series: Series) = SManga.create().apply {
         url = series.slug
         title = series.title
-        thumbnail_url = series.cover
-        description = buildString {
-            series.description?.let(::append)
-            series.aliases.let {
-                if (!it.isNullOrEmpty()) {
-                    it.joinTo(this, "\n", "\n\nAlternative titles:\n")
-                }
-            }
-        }
+        thumbnailUrl = series.cover
+        description = series.description
+        altTitles = series.aliases.orEmpty()
         author = series.authors?.joinToString()
         artist = series.artists?.joinToString()
-        genre = series.categories?.joinToString()
+        genres = series.categories.orEmpty()
         status = if (series.licensed == true) {
-            SManga.LICENSED
+            SManga.Status.LICENSED
         } else {
             when (series.status) {
-                "completed" -> SManga.COMPLETED
-                "ongoing" -> SManga.ONGOING
-                "hiatus" -> SManga.ON_HIATUS
-                "canceled" -> SManga.CANCELLED
-                else -> SManga.UNKNOWN
+                "completed" -> SManga.Status.COMPLETED
+                "ongoing" -> SManga.Status.ONGOING
+                "hiatus" -> SManga.Status.ON_HIATUS
+                "canceled" -> SManga.Status.CANCELLED
+                else -> SManga.Status.UNKNOWN
             }
         }
     }

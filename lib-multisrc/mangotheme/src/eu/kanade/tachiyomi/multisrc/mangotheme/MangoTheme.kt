@@ -6,18 +6,19 @@ import android.os.Looper
 import android.widget.Toast
 import androidx.preference.EditTextPreference
 import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.network.POST
 import eu.kanade.tachiyomi.source.ConfigurableSource
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
+import keiyoushi.network.fetch
 import keiyoushi.network.get
 import keiyoushi.network.rateLimit
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.getPreferencesLazy
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonString
@@ -157,13 +158,13 @@ abstract class MangoTheme :
 
     protected fun Headers.Builder.addMangoThemeHeaders(): Headers.Builder = set("Accept-Language", "$lang, en-US;q=0.8, en;q=0.7")
 
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val result = client.get("$apiUrl/obras/top10/views?periodo=total")
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val result = client.get("$apiUrl/obras/top10/views?periodo=total", Fetch.XHR)
             .parseAs<MangoThemeResponse<List<MangoThemeMangaDto>>>()
         return MangasPage(result.items.map { it.toSManga(cdnUrl) }, false)
     }
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = parseMangasPage(client.get("$apiUrl/capitulos/recentes?pagina=$page&limite=$latestPageSize"))
+    override suspend fun getLatestMangaList(page: Int): MangasPage = parseMangasPage(client.get("$apiUrl/capitulos/recentes?pagina=$page&limite=$latestPageSize", Fetch.XHR))
 
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
         val url = "$apiUrl/obras".toHttpUrl().newBuilder()
@@ -175,7 +176,7 @@ abstract class MangoTheme :
         filters.filterIsInstance<MangoThemeUrlQueryFilter>()
             .forEach { it.addQueryParameter(url) }
 
-        return parseMangasPage(client.get(url.build()))
+        return parseMangasPage(client.get(url.build(), Fetch.XHR))
     }
 
     private fun parseMangasPage(response: Response): MangasPage {
@@ -201,21 +202,21 @@ abstract class MangoTheme :
     }
 
     // details and chapters come from the same endpoint
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
         val storedSlug = manga.url.extractStoredSlug().takeIf { it.isNotEmpty() }
-        val dto = client.get("$apiUrl/obras/${manga.url.extractMangaId()}")
+        val dto = client.get("$apiUrl/obras/${manga.url.extractMangaId()}", Fetch.XHR)
             .parseAs<MangoThemeResponse<MangoThemeMangaDto>>()
             .items
 
         val fallbackSlug = dto.slug ?: storedSlug
         val chapterList = dto.chapters
             .map { it.toSChapter(fallbackSlug) }
-            .sortedByDescending { it.chapter_number }
+            .sortedByDescending { it.chapterNumber }
 
         return SMangaUpdate(dto.toSManga(cdnUrl, storedSlug), chapterList)
     }
@@ -224,7 +225,7 @@ abstract class MangoTheme :
         val mangaId = chapter.url.extractChapterMangaId()
         val chapterNumber = chapter.url.extractChapterNumber()
 
-        val pages = client.get("$apiUrl/obras/$mangaId/capitulos/$chapterNumber")
+        val pages = client.get("$apiUrl/obras/$mangaId/capitulos/$chapterNumber", Fetch.XHR)
             .parseAs<MangoThemeResponse<MangoThemePageChapterDto>>()
             .items
             .pages
@@ -319,7 +320,12 @@ abstract class MangoTheme :
             password = password,
         ).toJsonString().toRequestBody(JSON_MEDIA_TYPE)
 
-        val request = POST("$apiUrl/auth/login", headers, body)
+        val request = Request.Builder()
+            .url("$apiUrl/auth/login")
+            .headers(headers)
+            .post(body)
+            .fetch(Fetch.XHR)
+            .build()
         network.client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 ""

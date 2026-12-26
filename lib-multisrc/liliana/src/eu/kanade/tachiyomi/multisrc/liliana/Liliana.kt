@@ -2,14 +2,15 @@ package eu.kanade.tachiyomi.multisrc.liliana
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.network.post
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
@@ -30,7 +31,7 @@ abstract class Liliana : KeiSource() {
 
     // ============================== Popular ===============================
 
-    override suspend fun getPopularManga(page: Int): MangasPage = popularMangaParse(client.get("$baseUrl/ranking/week/$page").asJsoup())
+    override suspend fun getPopularMangaList(page: Int): MangasPage = popularMangaParse(client.get("$baseUrl/ranking/week/$page", Fetch.DOCUMENT).asJsoup())
 
     protected open fun popularMangaParse(document: Document): MangasPage {
         val elements = document.select(popularMangaSelector())
@@ -44,7 +45,7 @@ abstract class Liliana : KeiSource() {
     protected open fun popularMangaSelector(): String = "div#main div.grid > div"
 
     protected open fun popularMangaFromElement(element: Element): SManga = SManga.create().apply {
-        thumbnail_url = element.selectFirst("img")?.imgAttr()
+        thumbnailUrl = element.selectFirst("img")?.imgAttr()
         with(element.selectFirst(".text-center a")!!) {
             title = text()
             setUrlWithoutDomain(attr("abs:href"))
@@ -55,7 +56,7 @@ abstract class Liliana : KeiSource() {
 
     // =============================== Latest ===============================
 
-    override suspend fun getLatestUpdates(page: Int): MangasPage = popularMangaParse(client.get("$baseUrl/all-manga/$page/?sort=last_update&status=0").asJsoup())
+    override suspend fun getLatestMangaList(page: Int): MangasPage = popularMangaParse(client.get("$baseUrl/all-manga/$page/?sort=last_update&status=0", Fetch.DOCUMENT).asJsoup())
 
     // =============================== Search ===============================
 
@@ -78,7 +79,7 @@ abstract class Liliana : KeiSource() {
             addPathSegment("")
         }.build()
 
-        return popularMangaParse(client.get(url).asJsoup())
+        return popularMangaParse(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     private suspend fun postSearch(query: String): MangasPage {
@@ -92,12 +93,12 @@ abstract class Liliana : KeiSource() {
             add("X-Requested-With", "XMLHttpRequest")
         }.build()
 
-        val mangaList = client.post("$baseUrl/ajax/search", formHeaders, formBody)
+        val mangaList = client.post("$baseUrl/ajax/search", formHeaders, Fetch.XHR, formBody)
             .parseAs<SearchResponseDto>().list.map { manga ->
                 SManga.create().apply {
                     setUrlWithoutDomain(manga.url)
                     title = manga.name
-                    thumbnail_url = baseUrl + manga.cover
+                    thumbnailUrl = baseUrl + manga.cover
                 }
             }
 
@@ -108,14 +109,14 @@ abstract class Liliana : KeiSource() {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.firstOrNull() != "manga" || url.pathSegments.size < 2) return null
 
         val mangaUrl = "/manga/${url.pathSegments[1]}"
-        return mangaDetailsParse(client.get(baseUrl + mangaUrl).asJsoup()).apply { this.url = mangaUrl }
+        return mangaDetailsParse(client.get(baseUrl + mangaUrl, Fetch.DOCUMENT).asJsoup()).apply { this.url = mangaUrl }
     }
 
     // =============================== Filters ==============================
 
     override val supportsFilterFetching get() = true
 
-    override suspend fun fetchFilterData(): JsonElement = parseFilters(client.get("$baseUrl/filter").asJsoup()).toJsonElement()
+    override suspend fun fetchFilterData(): JsonElement = parseFilters(client.get("$baseUrl/filter", Fetch.DOCUMENT).asJsoup()).toJsonElement()
 
     protected open fun parseFilters(document: Document) = FilterData(
         genreName = document.selectFirst("div.advanced-genres > h3")?.text() ?: "",
@@ -167,13 +168,13 @@ abstract class Liliana : KeiSource() {
     // =========================== Manga Details ============================
 
     // details and chapters come from the same page
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val document = client.get(getMangaUrl(manga)).asJsoup()
+        val document = client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()
         return SMangaUpdate(
             mangaDetailsParse(document),
             document.select(chapterListSelector()).map { chapterFromElement(it) },
@@ -182,21 +183,21 @@ abstract class Liliana : KeiSource() {
 
     protected open fun mangaDetailsParse(document: Document): SManga = SManga.create().apply {
         description = document.selectFirst("div#syn-target")?.text()
-        thumbnail_url = document.selectFirst(".a1 > figure img")?.imgAttr()
+        thumbnailUrl = document.selectFirst(".a1 > figure img")?.imgAttr()
         title = document.selectFirst(".a2 header h1")!!.text()
-        genre = document.select(".a2 div > a[rel='tag'].label").joinToString { it.text() }
+        genres = document.select(".a2 div > a[rel='tag'].label").map { it.text() }
         author = document.selectFirst("div.y6x11p i.fas.fa-user + span.dt")?.text()?.takeUnless {
             it.equals("updating", true)
         }
         status = document.selectFirst("div.y6x11p i.fas.fa-rss + span.dt").parseStatus()
     }
 
-    private fun Element?.parseStatus(): Int = when (this?.text()?.lowercase()) {
-        "ongoing", "đang tiến hành", "進行中" -> SManga.ONGOING
-        "completed", "hoàn thành", "完了" -> SManga.COMPLETED
-        "on-hold", "tạm ngưng", "保留" -> SManga.ON_HIATUS
-        "canceled", "đã huỷ", "キャンセル" -> SManga.CANCELLED
-        else -> SManga.UNKNOWN
+    private fun Element?.parseStatus(): SManga.Status = when (this?.text()?.lowercase()) {
+        "ongoing", "đang tiến hành", "進行中" -> SManga.Status.ONGOING
+        "completed", "hoàn thành", "完了" -> SManga.Status.COMPLETED
+        "on-hold", "tạm ngưng", "保留" -> SManga.Status.ON_HIATUS
+        "canceled", "đã huỷ", "キャンセル" -> SManga.Status.CANCELLED
+        else -> SManga.Status.UNKNOWN
     }
 
     // ============================== Chapters ==============================
@@ -205,7 +206,7 @@ abstract class Liliana : KeiSource() {
 
     protected open fun chapterFromElement(element: Element): SChapter = SChapter.create().apply {
         element.selectFirst("time[datetime]")?.also {
-            date_upload = it.attr("datetime").toLongOrNull()?.let { time -> time * 1000L } ?: 0L
+            dateUpload = it.attr("datetime").toLongOrNull()?.let { time -> time * 1000L } ?: 0L
         }
         with(element.selectFirst("a")!!) {
             name = text()
@@ -217,7 +218,7 @@ abstract class Liliana : KeiSource() {
 
     override suspend fun getPageList(chapter: SChapter): List<Page> {
         val chapterUrl = getChapterUrl(chapter)
-        val document = client.get(chapterUrl).asJsoup()
+        val document = client.get(chapterUrl, Fetch.DOCUMENT).asJsoup()
         val script = document.selectFirst("script:containsData(const CHAPTER_ID)")?.data()
             ?: throw Exception("Failed to get chapter id")
 
@@ -230,7 +231,7 @@ abstract class Liliana : KeiSource() {
             add("X-Requested-With", "XMLHttpRequest")
         }.build()
 
-        val data = client.get("$baseUrl/ajax/image/list/chap/$chapterId", pageHeaders)
+        val data = client.get("$baseUrl/ajax/image/list/chap/$chapterId", pageHeaders, Fetch.XHR)
             .parseAs<PageListResponseDto>()
 
         if (!data.status) {
@@ -261,11 +262,10 @@ abstract class Liliana : KeiSource() {
         return !path.endsWith(".svg") && !lowerUrl.contains("loading_comments")
     }
 
-    override fun imageRequest(page: Page): Request = super.imageRequest(page).newBuilder()
+    override fun getImageRequest(page: Page): Request = super.getImageRequest(page).newBuilder()
         .header("Accept", "image/avif,image/webp,*/*")
         .header("Host", page.imageUrl!!.toHttpUrl().host)
         .removeHeader("Referer")
-        .removeHeader("Origin")
         .build()
 
     // ============================= Utilities ==============================

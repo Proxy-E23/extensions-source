@@ -2,14 +2,15 @@ package eu.kanade.tachiyomi.multisrc.oceanwp
 
 import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
-import eu.kanade.tachiyomi.source.model.MangasPage
-import eu.kanade.tachiyomi.source.model.Page
-import eu.kanade.tachiyomi.source.model.SChapter
-import eu.kanade.tachiyomi.source.model.SManga
-import eu.kanade.tachiyomi.source.model.SMangaUpdate
-import eu.kanade.tachiyomi.source.model.UpdateStrategy
+import keiyoushi.network.Fetch
 import keiyoushi.network.get
 import keiyoushi.source.KeiSource
+import keiyoushi.source.model.MangasPage
+import keiyoushi.source.model.Page
+import keiyoushi.source.model.SChapter
+import keiyoushi.source.model.SManga
+import keiyoushi.source.model.SMangaUpdate
+import keiyoushi.source.model.UpdateStrategy
 import keiyoushi.utils.asJsoup
 import keiyoushi.utils.parseAs
 import keiyoushi.utils.toJsonElement
@@ -24,8 +25,8 @@ abstract class OceanWP : KeiSource() {
     override val supportsLatest = false
 
     // Popular
-    override suspend fun getPopularManga(page: Int): MangasPage {
-        val document = client.get(if (page > 1) "$baseUrl/page/$page/" else baseUrl).asJsoup()
+    override suspend fun getPopularMangaList(page: Int): MangasPage {
+        val document = client.get(if (page > 1) "$baseUrl/page/$page/" else baseUrl, Fetch.DOCUMENT).asJsoup()
         val mangas = document.select("article.blog-entry").map { element ->
             popularMangaFromElement(element)
         }
@@ -37,11 +38,11 @@ abstract class OceanWP : KeiSource() {
         val link = element.selectFirst("h2.blog-entry-title a")!!
         title = link.text()
         setUrlWithoutDomain(link.absUrl("href"))
-        thumbnail_url = element.selectFirst("div.thumbnail img")?.absUrl("src")
+        thumbnailUrl = element.selectFirst("div.thumbnail img")?.absUrl("src")
     }
 
     // Latest
-    override suspend fun getLatestUpdates(page: Int): MangasPage = throw UnsupportedOperationException()
+    override suspend fun getLatestMangaList(page: Int): MangasPage = throw UnsupportedOperationException()
 
     // Search
     override suspend fun getSearchMangaList(page: Int, query: String, filters: FilterList): MangasPage {
@@ -67,7 +68,7 @@ abstract class OceanWP : KeiSource() {
             }.build().toString()
         }
 
-        return searchMangaParse(client.get(url).asJsoup())
+        return searchMangaParse(client.get(url, Fetch.DOCUMENT).asJsoup())
     }
 
     private fun searchMangaParse(document: Document): MangasPage {
@@ -82,23 +83,23 @@ abstract class OceanWP : KeiSource() {
         val link = element.selectFirst("h2.search-entry-title a, h2.blog-entry-title a")!!
         title = link.text()
         setUrlWithoutDomain(link.absUrl("href"))
-        thumbnail_url = element.selectFirst("div.thumbnail img")?.absUrl("src")
+        thumbnailUrl = element.selectFirst("div.thumbnail img")?.absUrl("src")
     }
 
     override suspend fun getMangaByUrl(url: HttpUrl): SManga? {
         if (url.host != baseUrl.toHttpUrl().host || url.pathSegments.none { it.isNotEmpty() }) return null
 
-        return mangaDetailsParse(client.get(url).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
+        return mangaDetailsParse(client.get(url, Fetch.DOCUMENT).asJsoup()).apply { setUrlWithoutDomain(url.toString()) }
     }
 
     // Details
-    override suspend fun fetchMangaUpdate(
+    override suspend fun getMangaUpdate(
         manga: SManga,
         chapters: List<SChapter>,
         fetchDetails: Boolean,
         fetchChapters: Boolean,
     ): SMangaUpdate {
-        val details = if (fetchDetails) mangaDetailsParse(client.get(getMangaUrl(manga)).asJsoup()) else manga
+        val details = if (fetchDetails) mangaDetailsParse(client.get(getMangaUrl(manga), Fetch.DOCUMENT).asJsoup()) else manga
         val chapter = SChapter.create().apply {
             name = "Chapter 1"
             setUrlWithoutDomain(manga.url)
@@ -110,15 +111,15 @@ abstract class OceanWP : KeiSource() {
         val content = document.selectFirst("div#content") ?: document
         title = content.selectFirst(".entry-title")!!.text()
         description = content.selectFirst("div.entry-content")?.text()
-        genre = content.select("li.meta-cat a, li.meta-category a").joinToString { it.text() }
-        thumbnail_url = content.selectFirst("div.thumbnail img")?.absUrl("src")
-        update_strategy = UpdateStrategy.ONLY_FETCH_ONCE
-        status = SManga.COMPLETED
+        genres = content.select("li.meta-cat a, li.meta-category a").map { it.text() }
+        thumbnailUrl = content.selectFirst("div.thumbnail img")?.absUrl("src")
+        updateStrategy = UpdateStrategy.ONLY_FETCH_ONCE
+        status = SManga.Status.COMPLETED
     }
 
     // Pages
     override suspend fun getPageList(chapter: SChapter): List<Page> {
-        val document = client.get(getChapterUrl(chapter)).asJsoup()
+        val document = client.get(getChapterUrl(chapter), Fetch.DOCUMENT).asJsoup()
         return document.select("div.entry-content img").mapIndexed { i, img ->
             val url = img.absUrl("src")
             Page(i, document.location(), url)
@@ -131,7 +132,7 @@ abstract class OceanWP : KeiSource() {
     override val supportsFilterFetching get() = true
 
     override suspend fun fetchFilterData(): JsonElement {
-        val document = client.get(baseUrl).asJsoup()
+        val document = client.get(baseUrl, Fetch.DOCUMENT).asJsoup()
         val categories = document.select("ul.sub-menu li[class*=menu-item-type-taxonomy] a").map {
             Pair(it.text(), it.absUrl("href"))
         }
