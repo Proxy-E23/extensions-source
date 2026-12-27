@@ -117,19 +117,15 @@ abstract class CapibaraHub :
         .addQueryParameter("type", COMIC_TYPE_CODES)
         .apply {
             when (nsfwMode) {
-                NSFW_HIDE -> addQueryParameter("nsfw", "false")
-                NSFW_ONLY -> addQueryParameter("nsfw", "true")
+                NSFW_HIDE -> addQueryParameter("excludeGenre", "Hentai")
+                NSFW_ONLY -> addQueryParameter("genre", "Hentai")
             }
         }
 
     private suspend fun parseMangaList(url: HttpUrl, page: Int, headers: Headers): MangasPage {
         val result = client.get(url, headers, Fetch.XHR).parseAs<Data<SeriesListDto>>()
 
-        // El sitio puede marcar como +18 solo al scanlator y no a la serie
-        val hideAdult = nsfwMode == NSFW_HIDE
-        val mangas = result.data.items
-            .filterNot { hideAdult && it.isAdult }
-            .map { it.toSManga() }
+        val mangas = result.data.items.map { it.toSManga() }
 
         return MangasPage(mangas, page < result.data.maxPage)
     }
@@ -141,10 +137,15 @@ abstract class CapibaraHub :
         val url = "$baseUrl/api/manga-custom".toHttpUrl().newBuilder()
             .addQueryParameter("ids", ids)
             .addQueryParameter("type", COMIC_TYPE_CODES)
+            .apply {
+                when (nsfwMode) {
+                    NSFW_HIDE -> addQueryParameter("excludeGenre", "Hentai")
+                    NSFW_ONLY -> addQueryParameter("genre", "Hentai")
+                }
+            }
             .build()
 
         return client.get(url, Fetch.XHR).parseAs<Data<SeriesListDto>>().data.items
-            .filterNot { nsfwMode == NSFW_HIDE && it.isAdult }
             .map { it.toSManga() }
     }
 
@@ -240,18 +241,18 @@ abstract class CapibaraHub :
     override val supportsFilterFetching get() = true
 
     override suspend fun fetchFilterData(): JsonElement = coroutineScope {
-        val sfwScans = async { fetchAllScans(includeNsfw = false) }
-        val nsfwScans = async { fetchAllScans(includeNsfw = true) }
+        val sfwScans = async { fetchAllScans("excludeGenre") }
+        val hentaiScans = async { fetchAllScans("genre") }
         val genres = async { client.get("$baseUrl/api/genre", Fetch.XHR).parseAs<Data<List<NameDto>>>().data }
         val demographies = async { client.get("$baseUrl/api/demography", Fetch.XHR).parseAs<Data<List<FilterOptionDto>>>().data }
 
-        // Los que solo aparecen al incluir contenido +18
-        val sfwIds = sfwScans.await().map { it.second }.toSet()
-        val adultScans = nsfwScans.await().map { it.second }.filterNot { it in sfwIds }
+        val sfw = sfwScans.await()
+        val hentai = hentaiScans.await()
 
         FilterData(
-            scans = (sfwScans.await() + nsfwScans.await()).distinctBy { it.second }.sortedBy { it.first },
-            adultScans = adultScans,
+            scans = (sfw + hentai).distinctBy { it.second }.sortedBy { it.first },
+            sfwScans = sfw.map { it.second },
+            hentaiScans = hentai.map { it.second },
             genres = genres.await().map { it.name },
             demographies = demographies.await().map { it.name to it.slug },
         ).toJsonElement()
@@ -292,32 +293,36 @@ abstract class CapibaraHub :
         val adultScans = data.adultScans.toSet()
 
         return when (nsfwMode) {
-            NSFW_HIDE -> data.scans.filterNot { it.second in adultScans }
-            NSFW_ONLY -> data.scans.filter { it.second in adultScans }
+            NSFW_HIDE -> data.sfwScans?.let { ids ->
+                data.scans.filter { it.second in ids }
+            } ?: data.scans.filterNot { it.second in adultScans }
+            NSFW_ONLY -> data.hentaiScans?.let { ids ->
+                data.scans.filter { it.second in ids }
+            } ?: data.scans.filter { it.second in adultScans }
             else -> data.scans
         }
     }
 
-    private suspend fun fetchAllScans(includeNsfw: Boolean): List<Pair<String, String>> {
+    private suspend fun fetchAllScans(genreParameter: String): List<Pair<String, String>> {
         val scans = mutableListOf<Pair<String, String>>()
         var page = 1
 
         while (true) {
-            val url = "$baseUrl/api/landing/scans".toHttpUrl().newBuilder()
+            val url = "$baseUrl/api/manga-custom".toHttpUrl().newBuilder()
                 .addQueryParameter("page", page.toString())
-                .addQueryParameter("sort", "name")
                 .addQueryParameter("limit", "100")
-                .apply { if (includeNsfw) addQueryParameter("includeNSFW", "true") }
+                .addQueryParameter("type", COMIC_TYPE_CODES)
+                .addQueryParameter(genreParameter, "Hentai")
                 .build()
 
-            val response = client.get(url, Fetch.XHR).parseAs<Data<ScanListDto>>().data
-            scans += response.items.map { it.name to it.id }
+            val response = client.get(url, Fetch.XHR).parseAs<Data<SeriesListDto>>().data
+            scans += response.items.map { it.scanlator }
 
-            if (!response.hasNextPage()) break
+            if (page >= response.maxPage) break
             page++
         }
 
-        return scans
+        return scans.distinctBy { it.second }
     }
 
     // Preferencias

@@ -43,10 +43,12 @@ class SeriesListItemDto(
     private val imageUrl: String?,
     private val title: String,
     private val organization: OrganizationDto,
+    private val organizationId: Int,
     @SerialName("_jointSlug") private val jointSlug: String?,
     private val isNSFW: Boolean = false,
 ) {
     val isAdult get() = isNSFW || organization.isNSFW
+    val scanlator get() = organization.name to organizationId.toString()
 
     fun toSManga() = SManga(
         url = "${manga.slug}/${organization.slug}/${id.content}",
@@ -234,6 +236,8 @@ class FilterData(
     val genres: List<String>,
     val demographies: List<Pair<String, String>>,
     val adultScans: List<String> = emptyList(),
+    val sfwScans: List<String>? = null,
+    val hentaiScans: List<String>? = null,
 )
 
 @Serializable
