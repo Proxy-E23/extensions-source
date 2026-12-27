@@ -192,6 +192,7 @@ def get_all_modules() -> tuple[list[str], list[str]]:
 def main() -> None:
     _, ref, build_type = sys.argv
     modules, deleted = get_module_list(ref)
+    modules = [m for m in modules if m != ":src:all:capibaratraductor"]
 
     chunked = {
         "chunk": [
