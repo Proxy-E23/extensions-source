@@ -16,7 +16,7 @@ LANGUAGE_REGEX = re.compile(r"tachiyomi-([^.]+)")
 # emitted by each assembleRelease.
 ARTIFACTS_DIR = Path.home() / "apk-artifacts"
 
-# The checked-out `repo` (or `beta-repo`) branch we publish into (the working directory).
+# The checked-out `manga` (or `manga-beta`) branch we publish into (the working directory).
 REPO_DIR = Path.cwd()
 REPO_APK_DIR = REPO_DIR / "apk"
 REPO_JAR_DIR = REPO_DIR / "jar"
@@ -24,11 +24,11 @@ REPO_APK_DIR.mkdir(parents=True, exist_ok=True)
 REPO_JAR_DIR.mkdir(parents=True, exist_ok=True)
 
 # Which branches we're publishing to/from, so beta stays fully isolated from prod.
-REPO_BRANCH = os.environ.get("TARGET_REPO_BRANCH", "repo")
+REPO_BRANCH = os.environ.get("TARGET_REPO_BRANCH", "manga")
 SOURCE_REF = os.environ.get("SOURCE_REF_NAME", "main")
 
-APK_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/M-Repo@{REPO_BRANCH}/apk"
-JAR_BASE_URL = f"https://raw.githubusercontent.com/Proxy-E23/M-Repo/{REPO_BRANCH}/jar"
+APK_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/extensions@{REPO_BRANCH}/apk"
+JAR_BASE_URL = f"https://raw.githubusercontent.com/Proxy-E23/extensions/{REPO_BRANCH}/jar"
 ICON_BASE_URL = f"https://cdn.jsdelivr.net/gh/Proxy-E23/extensions-source@{SOURCE_REF}"
 
 to_delete: list[str] = json.loads(sys.argv[1])
